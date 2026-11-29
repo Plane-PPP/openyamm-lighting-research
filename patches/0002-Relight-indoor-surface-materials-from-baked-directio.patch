@@ -1,0 +1,500 @@
+From 523ba59d92717619474e027b76ba32dcb27dff35 Mon Sep 17 00:00:00 2001
+From: Codex <redacted>
+Date: Sat, 28 Nov 2026 22:52:41 +0000
+Subject: [PATCH 2/6] Relight indoor surface materials from baked direction
+
+Add opt-in directional material shaders for the main view. Share the RGBM UVs and retain the existing lightmap path on older sidecars or when the optional resources are unavailable.
+---
+ cmake/BgfxRuntime.cmake                |   9 ++
+ devdocs/INDOOR_BAKED_LIGHTING.md       |  33 +++++-
+ game/app/GameApplication.cpp           |   1 +
+ game/app/GameSettings.cpp              |   5 +
+ game/app/GameSettings.h                |   1 +
+ game/indoor/IndoorRenderer.cpp         | 135 +++++++++++++++++++++----
+ game/indoor/IndoorRenderer.h           |   7 ++
+ game/shaders/fs_indoor_textured_lit.sc |  70 ++++++++++---
+ 8 files changed, 227 insertions(+), 34 deletions(-)
+
+diff --git a/cmake/BgfxRuntime.cmake b/cmake/BgfxRuntime.cmake
+index 00ab29a5b..b23cd516e 100644
+--- a/cmake/BgfxRuntime.cmake
++++ b/cmake/BgfxRuntime.cmake
+@@ -612,6 +612,10 @@ function(openyamm_configure_runtime_shaders)
+     openyamm_compile_bgfx_shader(
+         "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment"
+         "fs_indoor_textured_baked_materials.bin" "INDOOR_BAKED=1$<SEMICOLON>SURFACE_MATERIALS=1")
++    openyamm_compile_bgfx_shader(
++        "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment"
++        "fs_indoor_textured_baked_directional.bin"
++        "INDOOR_BAKED=1$<SEMICOLON>SURFACE_MATERIALS=1$<SEMICOLON>INDOOR_DIRECTIONAL=1")
+     # Translucent BLV faces (devdocs/INDOOR_TRANSLUCENT_FACES.md): tinted and alpha-blended, vertex-lit or baked.
+     openyamm_compile_bgfx_shader(
+         "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment" "fs_indoor_textured_translucent.bin"
+@@ -666,6 +670,10 @@ function(openyamm_configure_runtime_shaders)
+     openyamm_compile_bgfx_shader(
+         "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment"
+         "fs_indoor_textured_baked_materials_fog.bin" "INDOOR_BAKED=1$<SEMICOLON>INDOOR_FOG=1$<SEMICOLON>SURFACE_MATERIALS=1")
++    openyamm_compile_bgfx_shader(
++        "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment"
++        "fs_indoor_textured_baked_directional_fog.bin"
++        "INDOOR_BAKED=1$<SEMICOLON>INDOOR_FOG=1$<SEMICOLON>SURFACE_MATERIALS=1$<SEMICOLON>INDOOR_DIRECTIONAL=1")
+     openyamm_compile_bgfx_shader(
+         "${CMAKE_SOURCE_DIR}/game/shaders/fs_indoor_textured_lit.sc" "fragment"
+         "fs_indoor_textured_translucent_fog.bin" "INDOOR_FOG=1$<SEMICOLON>INDOOR_TRANSLUCENT=1")
+@@ -865,6 +873,7 @@ function(openyamm_configure_runtime_shaders)
+         fs_indoor_textured_translucent_glow.bin fs_indoor_textured_baked_translucent_glow.bin
+         fs_indoor_textured_translucent_glow_fog.bin fs_indoor_textured_baked_translucent_glow_fog.bin
+         fs_indoor_textured_lit_fog.bin fs_indoor_textured_lit_materials_fog.bin fs_indoor_textured_baked_fog.bin
++        fs_indoor_textured_baked_directional.bin fs_indoor_textured_baked_directional_fog.bin
+         fs_indoor_textured_baked_materials_fog.bin fs_indoor_textured_translucent_fog.bin
+         fs_indoor_textured_baked_translucent_fog.bin fs_indoor_water_fog.bin fs_indoor_water_ripples_fog.bin
+         fs_mirror.bin fs_indoor_mirror.bin fs_indoor_mirror_fog.bin
+diff --git a/devdocs/INDOOR_BAKED_LIGHTING.md b/devdocs/INDOOR_BAKED_LIGHTING.md
+index 1fcf2d09c..b81c76bac 100644
+--- a/devdocs/INDOOR_BAKED_LIGHTING.md
++++ b/devdocs/INDOOR_BAKED_LIGHTING.md
+@@ -192,7 +192,7 @@ no `u_indoorDaylight` term. A map whose sidecar is version 1 draws as before (on
+ Cost on such a map: a second page texture of the same size and one more fetch per lightmapped pixel. Sturmford City:
+ noon 85 / midnight 72 before, see the city README for after.
+ 
+-## Format (`<map>.lighting`, versions 1 and 2)
++## Format (`<map>.lighting`, versions 1–3)
+ 
+ Little endian. Magic `OYILIT1\0` (the indoor member of the `OYMLIT1` outdoor family). Lengths, offsets, counts, page
+ references, finite values, dependency paths and RLE spans are validated; trailing data is rejected.
+@@ -200,12 +200,13 @@ references, finite values, dependency paths and RLE spans are validated; trailin
+ | Offset | Type | Meaning |
+ | --- | --- | --- |
+ | 0 | 8 bytes | Magic |
+-| 8, 12 | u32 | Version 1, header bytes 64 |
++| 8, 12 | u32 | Version and header size (64 for versions 1–2, 68 for version 3) |
+ | 16 | u64 | FNV-1a 64 of the BLV bytes the bake was made from |
+ | 24, 28 | u32 | BLV face count, sector count |
+ | 32, 36 | u32 | Page count, dependency count |
+-| 40, 44, 48, 52, 56 | u32 | Offsets: page records (64), face records, sector records, dependencies, pixel data |
++| 40, 44, 48, 52, 56 | u32 | Offsets: page records (start after the header), face records, sector records, dependencies, pixel data |
+ | 60 | u32 | File length |
++| 64 | u32 | Version 3 page flags. Bit 0 adds the daylight page to every group. |
+ 
+ - **Page** (16 bytes): width, height, absolute payload offset, payload bytes. Payloads are adjacent in page order and
+   the last ends at the file's end. Each is the outdoor RLE of BGRM texels (`RGB * M * 4`, see the outdoor FORMAT.md),
+@@ -218,13 +219,39 @@ references, finite values, dependency paths and RLE spans are validated; trailin
+ - **Version 2** (daylight pages, above): the same layout with an even page count; page records come in pairs of equal
+   size, the static light (2i) then the open air's light at noon (2i+1), and a face references its pair's first
+   record. Noon light is their sum. The loader keeps the pairs as `pages` and `daylightPages`.
++- **Version 3** groups equal-sized pages as (base RGBM, direction), or (base RGBM, daylight RGBM, direction) when
++  flag bit 0 is set. A face references the group's base record. Other flag bits are reserved and must be zero.
++  The direction page uses the same RLE and row order. In BGRA8, RGB stores X, Y, Z in BLV world space as
++  `round(128 + 127 * component)`. Alpha is 255. The neutral texel is `(128, 128, 128, 255)`.
++  The renderer interpolates the signed components before normalizing. Vector length is the approximate share of
++  lighting from aligned direct sources.
+ - **Sector** (12 bytes, one per sector): actor ambient RGB in lighting units, 0–4.
+ - **Dependency**: path length u32, FNV-1a 64 u64, UTF-8 path rooted at `engine/` or `worlds/`. The producer records
+   the BLV, its scene file, every drawn face's texture and the installed recipe (`<map>.bake.json`, which holds the
+   profile, Blender version and producer hashes).
+ 
++### Directional bake
++
++Pass `--directional scene:ID` or `--directional extra:INDEX` to the Cycles baker once per selected static source.
++Use the `source` ID in the export's `lights` records or the zero-based index in `--extra-lights`. Each selected
++light adds one direct-only pass per page with scene geometry still casting shadows. The baker weights the direction
++toward each light by its visible direct luminance after exposure and clipping, then divides the sum by the greater
++of the base luminance and the sum of the selected luminances. Ambient and bounce reduce the moment's weight and
++opposing directions cancel. Movers, emitters, translucent and registered liquid charts receive neutral moments.
++
++The Cycles baker emits v3 pairs and includes sky lighting in the base RGBM. The renderer also accepts v3 triples
++with separate daylight. An ordinary Cycles bake still emits v1. Use `--rgbm-only-output <file>` to produce a v1
++export with the same base lighting for older engine builds. A pre-v3 loader falls back to vertex lighting when
++given a v3 sidecar.
++
+ ## Runtime
+ 
++On maps with v3 pages, `[video] directional_lightmaps = true` activates directional relighting on lightmapped
++opaque faces with full surface materials in the main view. `render directional_lightmaps on/off` switches it
++during a run. The default is off. Direction needs one extra texture fetch and up to one GGX evaluation per
++affected fragment. The directional textures use 4 bytes per texel and are uploaded on enable and released on
++disable. The standard RGBM path is available if directional resources fail to load.
++
+ - **Load** (`MapAssetLoader`, BLV branch, full presentation only): `<map>.lighting` beside the map is parsed by
+   `loadIndoorBakedLighting`; a bake whose geometry hash or face/sector counts differ from the loaded BLV is **stale and
+   ignored** (logged: "Ignoring the baked lighting of …"), as is a corrupt one; the map then renders unbaked. A valid
+diff --git a/game/app/GameApplication.cpp b/game/app/GameApplication.cpp
+index ab7bceb6e..842e27dd2 100644
+--- a/game/app/GameApplication.cpp
++++ b/game/app/GameApplication.cpp
+@@ -6590,6 +6590,7 @@ void GameApplication::registerDebugConsoleCommands()
+                 {"foliage", &m_renderFoliage}, {"instancing", &m_renderInstancing}, {"shadows", &m_settings.shadows},
+                 {"ao", &m_settings.ambientOcclusion}, {"grading", &m_settings.cinematicGrading},
+                 {"model_lods", &m_settings.modelLods}, {"lightmaps", &m_settings.lightmaps},
++                {"directional_lightmaps", &m_settings.directionalLightmaps},
+                 {"creature_outlines", &m_settings.creatureOutlines}, {"light_grid", &m_settings.lightGridEnabled},
+                 {"surface_materials", &m_settings.surfaceMaterials}, {"surface_parallax", &m_settings.surfaceParallax},
+                 {"surface_reflections", &m_settings.surfaceReflections},
+diff --git a/game/app/GameSettings.cpp b/game/app/GameSettings.cpp
+index c3b91a393..662479b89 100644
+--- a/game/app/GameSettings.cpp
++++ b/game/app/GameSettings.cpp
+@@ -1698,6 +1698,10 @@ std::optional<GameSettings> parseGameSettingsDocument(const IniDocument &documen
+     {
+         parseBoolValue(*value, settings.lightmaps);
+     }
++    if (const std::optional<std::string> value = getIniValue(document, "video", "directional_lightmaps"))
++    {
++        parseBoolValue(*value, settings.directionalLightmaps);
++    }
+ 
+     if (const std::optional<std::string> value = getIniValue(document, "video", "terrain_decorations"))
+     {
+@@ -2873,6 +2877,7 @@ std::vector<SettingsEntry> serializeGameSettings(const GameSettings &settings)
+     serializer.add("sharpening", settings.sharpening);
+     serializer.add("antialiasing", antialiasingValue(settings.antialiasing));
+     serializer.add("lightmaps", boolValue(settings.lightmaps));
++    serializer.add("directional_lightmaps", boolValue(settings.directionalLightmaps));
+     serializer.add("baked_sun_strength", *getBakedLightingSetting(settings, "baked_sun_strength"));
+     serializer.add("baked_sky_strength", *getBakedLightingSetting(settings, "baked_sky_strength"));
+     serializer.add("baked_sun_color", *getBakedLightingSetting(settings, "baked_sun_color"));
+diff --git a/game/app/GameSettings.h b/game/app/GameSettings.h
+index 3564d8a57..01672adfb 100644
+--- a/game/app/GameSettings.h
++++ b/game/app/GameSettings.h
+@@ -240,6 +240,7 @@ struct GameSettings
+     bool spriteOutline = false;
+     bool textureFiltering = true;
+     bool lightmaps = true;
++    bool directionalLightmaps = false;
+     // Linear multipliers of the separate baked sun/sky sources; identity preserves the authored bake.
+     float bakedSunStrength = 1.0f;
+     float bakedSkyStrength = 2.0f;
+diff --git a/game/indoor/IndoorRenderer.cpp b/game/indoor/IndoorRenderer.cpp
+index d846bb9d1..1400cc812 100644
+--- a/game/indoor/IndoorRenderer.cpp
++++ b/game/indoor/IndoorRenderer.cpp
+@@ -70,6 +70,27 @@ namespace
+ // The weather sound with the camera under cover on an open-sky map (a house, a tunnel): muffled, as through walls.
+ constexpr float CoveredWeatherAudibility = 0.3f;
+ constexpr float IndoorCameraVerticalFovDegrees = 60.0f;
++constexpr uint8_t IndoorDirectionalLightmapStage = 3;
++constexpr uint64_t IndoorLightmapSamplerFlags = BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP;
++
++bool uploadIndoorLightmapPages(
++    const std::vector<IndoorBakedLightingPage> &pages, std::vector<bgfx::TextureHandle> &handles)
++{
++    handles.reserve(pages.size());
++    for (const IndoorBakedLightingPage &page : pages)
++    {
++        const std::vector<uint32_t> pixels = page.decodePixels();
++        const bgfx::TextureHandle handle = createBgraTexture2D(uint16_t(page.width), uint16_t(page.height),
++            reinterpret_cast<const uint8_t *>(pixels.data()), uint32_t(pixels.size() * sizeof(uint32_t)),
++            TextureFilterProfile::Lightmap, IndoorLightmapSamplerFlags);
++        if (!bgfx::isValid(handle))
++        {
++            return false;
++        }
++        handles.push_back(handle);
++    }
++    return true;
++}
+ 
+ // u_indoorBakedDaylight[3] (fs_indoor_textured_lit.sc): the ambient level, the ambient's and the sun's scales; [0].w
+ // is set per draw (1 when the page has a daylight page).
+@@ -3066,23 +3087,9 @@ bool IndoorRenderer::initialize(
+         m_lightmapSamplerHandle = bgfx::createUniform("s_texLightmap", bgfx::UniformType::Sampler);
+         m_daylightmapSamplerHandle = bgfx::createUniform("s_texDaylightmap", bgfx::UniformType::Sampler);
+         m_indoorBakedDaylightUniformHandle = bgfx::createUniform("u_indoorBakedDaylight", bgfx::UniformType::Vec4, 3);
+-        bool pagesCreated = true;
+-        const auto createPages = [this, &pagesCreated](const std::vector<IndoorBakedLightingPage> &pages,
+-            std::vector<bgfx::TextureHandle> &handles)
+-        {
+-            for (const IndoorBakedLightingPage &page : pages)
+-            {
+-                const std::vector<uint32_t> pixels = page.decodePixels();
+-                const bgfx::TextureHandle handle = createBgraTexture2D(uint16_t(page.width), uint16_t(page.height),
+-                    reinterpret_cast<const uint8_t *>(pixels.data()), uint32_t(pixels.size() * sizeof(uint32_t)),
+-                    TextureFilterProfile::Lightmap, BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
+-                pagesCreated = pagesCreated && bgfx::isValid(handle);
+-                handles.push_back(handle);
+-            }
+-        };
+-        createPages(indoorMapData.bakedLighting->pages, m_lightmapTextureHandles);
+-        createPages(indoorMapData.bakedLighting->daylightPages, m_daylightmapTextureHandles);
+-        if (!pagesCreated || !bgfx::isValid(m_indoorBakedProgramHandle)
++        if (!uploadIndoorLightmapPages(indoorMapData.bakedLighting->pages, m_lightmapTextureHandles)
++            || !uploadIndoorLightmapPages(indoorMapData.bakedLighting->daylightPages, m_daylightmapTextureHandles)
++            || !bgfx::isValid(m_indoorBakedProgramHandle)
+             || (surfaceMaterials && !bgfx::isValid(m_indoorBakedMaterialProgramHandle))
+             || !bgfx::isValid(m_lightmapSamplerHandle) || !bgfx::isValid(m_daylightmapSamplerHandle)
+             || !bgfx::isValid(m_indoorBakedDaylightUniformHandle))
+@@ -4246,6 +4253,8 @@ void IndoorRenderer::render(
+         m_bakedLightingActive = bakedLightingWanted;
+         m_texturedBatchGeometryRevision = std::numeric_limits<uint64_t>::max();
+     }
++    updateDirectionalLightingResources(bakedLightingWanted && settings.surfaceMaterials
++        && settings.directionalLightmaps);
+ 
+     // A surface change (evt.SetTexture, a face hidden by a destructible, a click or the console) shows at once:
+     // changed face bits in place where they can be, else a rebuild.
+@@ -7313,6 +7322,8 @@ void IndoorRenderer::shutdown()
+         m_lightmapTextureHandles.clear();
+         m_daylightmapSamplerHandle = BGFX_INVALID_HANDLE;
+         m_daylightmapTextureHandles.clear();
++        destroyDirectionalLightingResources(false);
++        m_directionalLightingRequested = false;
+         m_indoorBakedDaylightUniformHandle = BGFX_INVALID_HANDLE;
+         m_surfaceNormalSamplerHandle = BGFX_INVALID_HANDLE;
+         m_surfaceDetailSamplerHandle = BGFX_INVALID_HANDLE;
+@@ -11591,8 +11602,20 @@ bool IndoorRenderer::submitTexturedFaces(const TexturedDrawGroup &group, const I
+         // Screen-space reflections trace the previous main view, so only main-view draws use them.
+         m_surfaceReflectionBinding.bind(viewId == MainViewId && m_surfaceReflectionsEnabled
+             && m_pPostProcessing != nullptr ? m_pPostProcessing->reflectionHistory() : nullptr);
+-        bgfx::submit(viewId, m_fog.enabled ? m_indoorFogProgramHandles[lightmapped ? 4 : 1]
+-            : lightmapped ? m_indoorBakedMaterialProgramHandle : m_indoorLitMaterialProgramHandle);
++        bgfx::ProgramHandle program = m_fog.enabled ? m_indoorFogProgramHandles[lightmapped ? 4 : 1]
++            : lightmapped ? m_indoorBakedMaterialProgramHandle : m_indoorLitMaterialProgramHandle;
++        const bgfx::ProgramHandle directionalProgram = m_fog.enabled ? m_indoorDirectionalFogProgramHandle
++            : m_indoorDirectionalProgramHandle;
++        if (viewId == MainViewId && lightmapped && group.key.waterColorAbgr == 0
++            && size_t(lightmapPage) < m_directionalLightmapTextureHandles.size()
++            && bgfx::isValid(directionalProgram) && bgfx::isValid(group.materialDetail))
++        {
++            // The moment lives in a linear, unmipped texture like RGBM. Its components interpolate before decoding.
++            bgfx::setTexture(IndoorDirectionalLightmapStage, m_directionalLightmapSamplerHandle,
++                m_directionalLightmapTextureHandles[size_t(lightmapPage)], uint32_t(IndoorLightmapSamplerFlags));
++            program = directionalProgram;
++        }
++        bgfx::submit(viewId, program);
+         return true;
+     }
+     bgfx::submit(viewId, m_fog.enabled ? m_indoorFogProgramHandles[lightmapped ? 3 : 0]
+@@ -12389,8 +12412,82 @@ void IndoorRenderer::applyTerrainVertices(size_t faceIndex, std::vector<Textured
+     }
+ }
+ 
++void IndoorRenderer::updateDirectionalLightingResources(bool enabled)
++{
++    const bool wanted = enabled && !m_surfaceGlowOnly && bgfx::isValid(m_indoorBakedMaterialProgramHandle)
++        && m_pIndoorMapData != nullptr && m_pIndoorMapData->bakedLighting
++        && !m_pIndoorMapData->bakedLighting->directionPages.empty();
++    if (wanted == m_directionalLightingRequested)
++    {
++        return;
++    }
++    m_directionalLightingRequested = wanted;
++    if (!wanted)
++    {
++        destroyDirectionalLightingResources();
++        return;
++    }
++
++    const bgfx::Caps &caps = *bgfx::getCaps();
++    const auto &pages = m_pIndoorMapData->bakedLighting->directionPages;
++    const bool oversized = std::any_of(pages.begin(), pages.end(), [&caps](const IndoorBakedLightingPage &page)
++    {
++        return page.width > caps.limits.maxTextureSize || page.height > caps.limits.maxTextureSize;
++    });
++    if (oversized || caps.limits.maxTextureSamplers <= IndoorDirectionalLightmapStage
++        || !bgfx::isTextureValid(0, false, 1, bgraTextureUploadFormat(), IndoorLightmapSamplerFlags))
++    {
++        std::cerr << "IndoorRenderer: directional lightmaps are unsupported, using RGBM lightmaps\n";
++        return;
++    }
++    m_indoorDirectionalProgramHandle =
++        loadProgram("vs_indoor_textured_baked", "fs_indoor_textured_baked_directional");
++    if (m_fog.enabled)
++    {
++        m_indoorDirectionalFogProgramHandle =
++            loadProgram("vs_indoor_textured_baked", "fs_indoor_textured_baked_directional_fog");
++    }
++    m_directionalLightmapSamplerHandle = bgfx::createUniform("s_texLightmapDirection", bgfx::UniformType::Sampler);
++    if (!bgfx::isValid(m_indoorDirectionalProgramHandle)
++        || (m_fog.enabled && !bgfx::isValid(m_indoorDirectionalFogProgramHandle))
++        || !bgfx::isValid(m_directionalLightmapSamplerHandle)
++        || !uploadIndoorLightmapPages(pages, m_directionalLightmapTextureHandles))
++    {
++        std::cerr << "IndoorRenderer: directional lightmaps unavailable, using RGBM lightmaps\n";
++        destroyDirectionalLightingResources();
++    }
++}
++
++void IndoorRenderer::destroyDirectionalLightingResources(bool destroyHandles)
++{
++    if (destroyHandles)
++    {
++        for (bgfx::TextureHandle handle : m_directionalLightmapTextureHandles)
++        {
++            bgfx::destroy(handle);
++        }
++        for (bgfx::ProgramHandle handle : {m_indoorDirectionalProgramHandle, m_indoorDirectionalFogProgramHandle})
++        {
++            if (bgfx::isValid(handle))
++            {
++                bgfx::destroy(handle);
++            }
++        }
++        if (bgfx::isValid(m_directionalLightmapSamplerHandle))
++        {
++            bgfx::destroy(m_directionalLightmapSamplerHandle);
++        }
++    }
++    m_directionalLightmapTextureHandles.clear();
++    m_indoorDirectionalProgramHandle = BGFX_INVALID_HANDLE;
++    m_indoorDirectionalFogProgramHandle = BGFX_INVALID_HANDLE;
++    m_directionalLightmapSamplerHandle = BGFX_INVALID_HANDLE;
++}
++
+ void IndoorRenderer::destroyBakedLightingResources()
+ {
++    destroyDirectionalLightingResources();
++    m_directionalLightingRequested = false;
+     for (std::vector<bgfx::TextureHandle> *pHandles : {&m_lightmapTextureHandles, &m_daylightmapTextureHandles})
+     {
+         for (bgfx::TextureHandle handle : *pHandles)
+diff --git a/game/indoor/IndoorRenderer.h b/game/indoor/IndoorRenderer.h
+index 86a796c41..85937b057 100644
+--- a/game/indoor/IndoorRenderer.h
++++ b/game/indoor/IndoorRenderer.h
+@@ -511,6 +511,8 @@ private:
+         std::span<const IndoorLightReachList> sourceReach = {}
+     );
+     void destroyBakedLightingResources();
++    void updateDirectionalLightingResources(bool enabled);
++    void destroyDirectionalLightingResources(bool destroyHandles = true);
+     // Scene terrain: the material set, the terrain face mask, the smooth surface and the programs (a map without a
+     // `terrain` block keeps none); false with an error for a broken terrain, which draws its faces textured instead.
+     bool initializeTerrain(const Engine::AssetFileSystem &assets, const std::string &worldId,
+@@ -996,6 +998,11 @@ private:
+     bgfx::UniformHandle m_indoorBakedDaylightUniformHandle = BGFX_INVALID_HANDLE;
+     std::array<float, 12> m_frameBakedDaylight = {};
+     bool m_bakedLightingActive = false;
++    bool m_directionalLightingRequested = false;
++    bgfx::ProgramHandle m_indoorDirectionalProgramHandle = BGFX_INVALID_HANDLE;
++    bgfx::ProgramHandle m_indoorDirectionalFogProgramHandle = BGFX_INVALID_HANDLE;
++    bgfx::UniformHandle m_directionalLightmapSamplerHandle = BGFX_INVALID_HANDLE;
++    std::vector<bgfx::TextureHandle> m_directionalLightmapTextureHandles;
+     // Translucent faces (IndoorMapData::translucentFaces): their programs (vertex-lit and baked) and the tint/opacity
+     // uniform, created only for a map that has such faces.
+     bgfx::ProgramHandle m_indoorTranslucentProgramHandle = BGFX_INVALID_HANDLE;
+diff --git a/game/shaders/fs_indoor_textured_lit.sc b/game/shaders/fs_indoor_textured_lit.sc
+index 8d2816f68..bc128f211 100644
+--- a/game/shaders/fs_indoor_textured_lit.sc
++++ b/game/shaders/fs_indoor_textured_lit.sc
+@@ -37,6 +37,10 @@ SAMPLER2D(s_texColor, 0);
+ SAMPLER2D(s_texLightmap, 1);
+ // A version 2 bake's daylight share of the same page (devdocs/INDOOR_BAKED_LIGHTING.md "Daylight pages").
+ SAMPLER2D(s_texDaylightmap, 2);
++#if INDOOR_DIRECTIONAL
++// Signed world-space direct-light moment in an unmipped UNORM texture.
++SAMPLER2D(s_texLightmapDirection, 3);
++#endif
+ // [0].rgb: the bake's ambient level, w = 1 when s_texDaylightmap holds the page's daylight; [1].rgb, [2].rgb: the
+ // scales of its ambient and sun shares this hour (1 at noon) on faces open to the sky (indoorBakedDaylightScale).
+ uniform vec4 u_indoorBakedDaylight[3];
+@@ -87,23 +91,33 @@ vec3 indoorVertexLight(vec4 color)
+     return color.rgb * (1.0 - (1.0 - color.a) * (1.0 - u_indoorDaylight[0].w));
+ }
+ 
+-// The static light: the room ambient plus the vertex bake of the static lights, or the face's lightmap (with its
+-// daylight page: as baked, or by the hour on a face open to the sky, daylit 1). The helpers take the varyings from
+-// main: Metal and HLSL see them only there.
+-vec3 indoorStaticLight(vec3 vertexLighting, vec2 lightmapUv, float daylit)
+-{
+ #if INDOOR_BAKED
++vec3 indoorBakedBase(vec2 lightmapUv)
++{
+     vec4 baked = texture2D(s_texLightmap, lightmapUv);
+-    vec3 light = baked.rgb * (baked.a * 4.0);
++    return baked.rgb * (baked.a * 4.0);
++}
++
++vec3 indoorBakedDaylight(vec2 lightmapUv, float daylit)
++{
+     if (u_indoorBakedDaylight[0].w > 0.5)
+     {
+         vec4 day = texture2D(s_texDaylightmap, lightmapUv);
+         vec3 daylight = day.rgb * (day.a * 4.0);
+         vec3 sky = min(daylight, u_indoorBakedDaylight[0].rgb);
+         vec3 scaled = sky * u_indoorBakedDaylight[1].rgb + (daylight - sky) * u_indoorBakedDaylight[2].rgb;
+-        light += mix(daylight, scaled, daylit);
++        return mix(daylight, scaled, daylit);
+     }
+-    return light;
++    return vec3_splat(0.0);
++}
++#endif
++
++// The room ambient plus the vertex bake, or the RGBM lightmap and its optional daylight share. The helpers take the
++// varyings from main: Metal and HLSL see them only there.
++vec3 indoorStaticLight(vec3 vertexLighting, vec2 lightmapUv, float daylit)
++{
++#if INDOOR_BAKED
++    return indoorBakedBase(lightmapUv) + indoorBakedDaylight(lightmapUv, daylit);
+ #else
+     return u_indoorLightParams.yzw + vertexLighting * 2.0;
+ #endif
+@@ -192,14 +206,41 @@ vec3 getIndoorLighting(vec3 worldPosition, vec3 normal, vec3 vertexLighting, vec
+ // detailed normal with their highlights, the room's light reflected by smooth and metal surfaces, and glow (glass is
+ // lit from outside, so it glows at any hour). Display-space result like getIndoorLighting's product.
+ vec3 surfaceIndoorColor(vec3 displayColor, SurfacePoint material, vec3 faceNormal, vec3 toCamera, float distance,
+-    vec3 vertexLighting, vec3 worldPosition, vec2 lightmapUv, vec3 faceInfo)
++    vec3 vertexLighting, vec3 worldPosition, vec2 lightmapUv, vec3 faceInfo, out vec3 room)
+ {
+     vec3 view = toCamera / max(distance, 0.001);
+     vec3 albedo = pow(max(displayColor, vec3_splat(0.0)), vec3_splat(2.2));
+     vec3 f0 = mix(vec3_splat(0.04), albedo, material.metal);
+-    vec3 room = indoorStaticLight(vertexLighting, lightmapUv, faceInfo.z) + indoorDaylight(material.normal, faceInfo.z);
+-    vec3 lighting = room * material.occlusion;
+     vec3 specular = vec3_splat(0.0);
++#if INDOOR_DIRECTIONAL
++    vec3 baked = indoorBakedBase(lightmapUv);
++    vec3 daylight = indoorBakedDaylight(lightmapUv, faceInfo.z);
++    room = baked + daylight;
++    vec3 lighting = room;
++    vec3 moment = (texture2D(s_texLightmapDirection, lightmapUv).rgb * 255.0 - 128.0) / 127.0;
++    float strength = length(moment);
++    if (strength >= 2.0 / 127.0)
++    {
++        vec3 direction = moment / strength;
++        float flatFacing = max(dot(faceNormal, direction), 0.0);
++        float detailedFacing = max(dot(material.normal, direction), 0.0);
++        float weight = min(strength, 1.0) * smoothstep(0.02, 0.15, flatFacing);
++        // The base bake already includes the face's angle. A flat material normal leaves its RGBM unchanged.
++        float relight = clamp(1.0 + (detailedFacing - flatFacing) / max(flatFacing, 0.15), 0.0, 2.0);
++        lighting = baked * mix(1.0, relight, weight) + daylight;
++        vec3 halfDirection = view + direction;
++        if (weight > 0.0 && dot(halfDirection, halfDirection) > 0.000001)
++        {
++            // A single moment approximates several sources; limit the highlight's peak.
++            specular = min(baked, vec3_splat(2.0)) * (0.25 * weight)
++                * surfaceSpecular(material.normal, view, direction, max(material.roughness, 0.25), f0);
++        }
++    }
++#else
++    room = indoorStaticLight(vertexLighting, lightmapUv, faceInfo.z) + indoorDaylight(material.normal, faceInfo.z);
++    vec3 lighting = room;
++#endif
++    lighting *= material.occlusion;
+     if (u_indoorFaceGrid.x > 0.5)
+     {
+         vec3 diffuse;
+@@ -372,13 +413,18 @@ void main()
+     }
+ 
+ #if SURFACE_MATERIALS
++    vec3 room;
+     vec3 color = surfaceIndoorColor(textureColor.rgb, material, faceNormal, toCamera, cameraDistance,
+-        indoorVertexLight(v_color0), v_worldPosition, v_lightmapUv, v_faceInfo);
++        indoorVertexLight(v_color0), v_worldPosition, v_lightmapUv, v_faceInfo, room);
+ #if INDOOR_FOG
+     // The light MM9's fog fades apart from the texture: the room's (static and daylight).
++#if INDOOR_BAKED
++    vec3 fogLight = room;
++#else
+     vec3 fogLight = indoorStaticLight(indoorVertexLight(v_color0), v_lightmapUv, v_faceInfo.z)
+         + indoorDaylight(faceNormal, v_faceInfo.z);
+ #endif
++#endif
+ #else
+     vec3 faceLighting = getIndoorLighting(v_worldPosition, indoorFlatNormal(v_worldPosition),
+         indoorVertexLight(v_color0), v_lightmapUv, v_faceInfo);
+-- 
+2.43.0
+

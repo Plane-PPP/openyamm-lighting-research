@@ -1,0 +1,48 @@
+From 9ae3d20657ec38fc9218bb5cc352a6b8a64d61bb Mon Sep 17 00:00:00 2001
+From: Plane-PPP <redacted>
+Date: Sat, 28 Nov 2026 23:45:13 +0000
+Subject: [PATCH 4/6] Increase signed relief from baked indoor light
+
+---
+ devdocs/INDOOR_BAKED_LIGHTING.md       | 6 ++++--
+ game/shaders/fs_indoor_textured_lit.sc | 4 ++--
+ 2 files changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/devdocs/INDOOR_BAKED_LIGHTING.md b/devdocs/INDOOR_BAKED_LIGHTING.md
+index 6d6af9205..8e4dab131 100644
+--- a/devdocs/INDOOR_BAKED_LIGHTING.md
++++ b/devdocs/INDOOR_BAKED_LIGHTING.md
+@@ -250,8 +250,10 @@ On maps with v3 pages, `[video] directional_lightmaps = true` activates directio
+ opaque faces with full surface materials in the main view. `render directional_lightmaps on/off` switches it
+ during a run. The default is off. Direction needs one extra texture fetch and up to one GGX evaluation per
+ affected fragment. The directional textures use 4 bytes per texel and are uploaded on enable and released on
+-disable. A signed tangent-plane perturbation adjusts the baked diffuse light around its original value. Its
+-strength is limited at grazing angles and the flat normal preserves the base light. The GGX term uses the unboosted
++disable. A signed tangent-plane perturbation adjusts the baked diffuse light around its original value. The
++diffuse response uses 2.25 times the moment weight, capped at one, and a 2.6 normal perturbation scale. Fully
++weighted diffuse remains within 0.35–1.65 times the base. Grazing angles fade the weight, and the flat normal
++preserves the base light. The GGX term uses the unboosted
+ moment and a roughness floor, with a peak limit that preserves its color. The standard RGBM path is available if
+ directional resources fail to load.
+ 
+diff --git a/game/shaders/fs_indoor_textured_lit.sc b/game/shaders/fs_indoor_textured_lit.sc
+index 14a08ff91..f9134ff0c 100644
+--- a/game/shaders/fs_indoor_textured_lit.sc
++++ b/game/shaders/fs_indoor_textured_lit.sc
+@@ -224,11 +224,11 @@ vec3 surfaceIndoorColor(vec3 displayColor, SurfacePoint material, vec3 faceNorma
+         vec3 direction = moment / strength;
+         float flatFacing = max(dot(faceNormal, direction), 0.0);
+         float facing = smoothstep(0.02, 0.15, flatFacing);
+-        float weight = min(1.75 * strength, 1.0) * facing;
++        float weight = min(2.25 * strength, 1.0) * facing;
+         // RGBM already contains the flat response. Use the signed tangent perturbation so opposite slopes
+         // change the diffuse light in opposite directions, even when the lamp grazes the wall.
+         vec3 relief = material.normal - faceNormal * dot(material.normal, faceNormal);
+-        float contrast = clamp(1.35 * dot(relief, direction) / max(flatFacing, 0.32), -0.45, 0.45);
++        float contrast = clamp(2.6 * dot(relief, direction) / max(flatFacing, 0.32), -0.65, 0.65);
+         lighting = baked * (1.0 + weight * contrast) + daylight;
+         vec3 halfDirection = view + direction;
+         if (facing > 0.0 && dot(halfDirection, halfDirection) > 0.000001)
+-- 
+2.43.0
+

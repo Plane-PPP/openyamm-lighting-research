@@ -1,0 +1,137 @@
+# Lighting proposals for OpenYAMM
+
+I'm building Medusa, a dark underground city campaign in OpenYAMM. I compared the OpenYAMM 3.4 renderer with Arx Libertatis 1.3-dev and the Arx Fatalis DX11 Enhanced 0.1.0 fork. The test scene is the Arx Fatalis prologue, converted locally from my purchased copy. The proposals below are ordered by how much they would help dark indoor maps. The liquids notes also cover the OpenYAMM 3.5 code.
+
+![Torch 05 at the same camera in OpenYAMM C2 and C8](images/torch-05.gif)
+
+*C2 → C8 combines a visible flame, scene dressing, calibrated lamp energy and directional baking. The wall 02 toggle below isolates directional relighting.*
+
+[Prototype and review steps](patches/PR.md) · [Research notes in Russian](#research-and-patches) · [Medusa city pilot](#medusa-city-pilot) · [Liquids](#liquids)
+
+## What OpenYAMM already does well
+
+OpenYAMM already has per-pixel dynamic lights through LightGrid (up to 256 per frame on High), normal, roughness, metal, height and parallax maps, screen-space and planar reflections, lava, AO, bloom, grading and sharpening. Cycles bakes provide soft shadows and bounced light. Mist layers and volumes, animated flames with halos, and translucent dressing made the original test scene much closer to Arx Libertatis through map work alone.
+
+The stand sheets use fixed camera positions. **L1** is the Arx Libertatis reference. **C2** is the original OpenYAMM stand. **C8** is the calibrated directional bake with continuous charts, and **C9** adds chart-local denoising and a larger sample budget. The low-priority proposals and several fire and ambience ideas use visual references or illustrations, as indicated in their captions.
+
+[Final test stand, L1 | C2 | C8](images/sheet-final.jpg) · [Denoising pass, L1 | C8 | C9](images/sheet-final-c9.jpg) · [Arx Libertatis and OpenYAMM J17 baseline](images/sheet-j17.jpg)
+
+## 1. Directional baked lighting
+
+**Highest impact.** The current indoor RGBM lightmaps supply baked colour. Dynamic lights can bring out a normal map and specular response, but with the party's Torch Light off, a fixed baked lamp leaves that material response missing. Enhanced evaluates up to 24 nearby static lights per pixel for specular. OpenYAMM's surface-materials plan already mentions a dominant direction for room bakes. [Surface materials plan, §8](https://github.com/pjasicek/openyamm/blob/77fa3d828/devdocs/SURFACE_MATERIALS_PLAN.md)
+
+Bake one signed BGRA8 direction page alongside each RGBM page in `bake_indoor.py`. Use Cycles visibility to weight the dominant direct-light direction. The weight falls in shadow, where bounce dominates and where opposing light contributions cancel. The wall shader uses the direction and baked colour to relight the material normal and a bounded specular highlight.
+
+The OpenYAMM 3.4 prototype reads older lightmaps and adds direction in `.lighting` v3. The runtime setting defaults to off. When enabled, the extra direction page costs four bytes per atlas texel and one bilinear texture sample per eligible fragment, plus the material response. The shader needs no depth or frame history. Android GLES shader variants compiled on the host. On-device validation and GPU timings remain open. [Prototype and review steps](patches/PR.md)
+
+![Wall 02 crop on the same C7 bake, alternating between direction off and on](images/wall-02-direction.gif)
+
+*Wall 02, direction off → on. Same C7 camera, RGBM bake and light settings. Watch the response inside individual stones and along the mortar.*
+
+[Early J24 prototype](images/sheet-j24.jpg) · [J24 toggle and RGBM controls](images/sheet-j24-control.jpg) · [J25 lamp calibration and LLF comparison](images/sheet-j25.jpg)
+
+## 2. Cleaner bakes with continuous charts, dilation and denoising
+
+**High impact.** Rasterising each triangle as a separate chart left brightness steps along shared edges in the converted Arx geometry. Joining shallow, nearly coplanar triangles into continuous charts, dilating each chart from its own covered texels and using the same lightmap filtering for RGBM and direction reduces those steps. The J26 floor crop at pose 06 went from 36 sampled shared edges above the RGBM jump threshold of 0.04 to 2. Some wall edges remain visible.
+
+Low Cycles sample counts also left broad blotches. The sixth patch adds chart-local Open Image Denoise in linear HDR before the lightmap is packed. The J28 comparison bundles OIDN with a higher sample budget, and the research notes include a 96-sample control without OIDN. [J26 and J28 results](patches/PR.md#j26-checks-and-results)
+
+![Floor 06 comparison across C4, J25 and J26, showing the reduction in diagonal seams](images/floor-06.jpg)
+
+*Floor 06, earlier bakes → C7 continuous charts. Compare the abrupt diagonals across the foreground floor.*
+
+[J25 seam close-ups](images/sheet-j25-seams.jpg) · [J26 wall close-up](images/wall-02.jpg) · [Full J26 sheet](images/sheet-j26.jpg) · [C8 and C9 denoising comparison](images/sheet-final-c9.jpg)
+
+## 3. Darker rooms from map data
+
+**Medium impact.** The indoor sector ambient path clamps the base at roughly 0.18 after mapping darkness level to `(248 − 8 × level) / 255`. An optional floor override per map or room would let authors keep unlit pockets dark while preserving readable fire pools. The cave reference shows the desired separation between near surfaces and recesses. [Indoor lighting paths](research/OPENYAMM_NOW.md#как-свет-доходит-до-кадра)
+
+![Cave entry in the C2 stand and darker recesses in Arx Libertatis](images/room-ambient.jpg)
+
+*OpenYAMM C2 → Arx Libertatis look reference at pose 07. Lighting and scene details differ across the two renders.*
+
+## 4. Flicker curve for fire lights
+
+**Medium impact.** OpenYAMM's pulsing lights use a sine wave. A low-cost fire curve could add random, slightly different variation per colour channel, as in Arx's `ex_flicker`, and share a phase or seed with the flame model's emission so the light pool and the visible flame change together.
+
+![OpenYAMM C4 flame and the Arx Libertatis reference with regular pulse and irregular flicker sketches](images/fire-reference.jpg)
+
+*Torch 05, current OpenYAMM dressing → Arx Libertatis fire reference. The curves illustrate the timing difference. The captures show the flame and the nearby surfaces that would respond to it.*
+
+[Adding visible fire and dressing in J18](images/sheet-j18.jpg) · [J19 flame, grate and ceiling hangings](images/sheet-j19.jpg)
+
+## 5. Bloom from scene colour
+
+**Medium impact.** OpenYAMM gathers bloom from emissive models and additive effects. An optional soft threshold on the rendered frame colour, as in Enhanced, would let bright non-emissive surfaces such as stone beside a fire contribute a little glow.
+
+![Same C4 capture annotated with the current emissive source and a proposed bloom contribution from lit masonry](images/bloom-reference.jpg)
+
+*Torch 05, emissive bloom → proposed scene-colour bloom. Annotations on the same C4 image mark the regions each pass would sample. The proposal adds the lit stone as a candidate when it clears the soft threshold.*
+
+## 6. Material maps for legacy textures
+
+**Medium impact.** Deriving height and normals directly from albedo with a Sobel filter made some dry masonry look wet or molten in the stand. Ceilings also picked up pale specular blobs. A legacy-texture cook option could separate broad albedo variations from detail, give dry stone weaker relief and set conservative roughness classes by texture name for MM6–MM8.
+
+![Medusa armourer masonry with material maps off and with tuned roughness and relief](images/legacy-materials.jpg)
+
+*Same Medusa doorway and party torch, maps off → hand-tuned material maps. Use the restrained response on the arch and jamb as a target for cook defaults.*
+
+[Matched J23 material comparisons](images/city-j23-materials.jpg) · [Material research and map recipes](research/RULES.md)
+
+## 7. Halo fade on occlusion
+
+**Low impact.** Arx fades light flares in and out over a few frames based on visibility. Easing the halo intensity after a visibility change would reduce popping as the camera moves past a doorway or a corner.
+
+![Torch halo with a hard-cut visibility curve and a proposed timed fade curve](images/halo-occlusion.jpg)
+
+*The same C4 capture under both curves. The curves illustrate the current hard cut and the proposed fade across an occlusion event.*
+
+## 8. Shadows from a few key point lights
+
+**Low impact.** Add optional cubemap shadows for one to six marked lights, as in the Arx VR 0.5.0 fork. Updating those cubemaps is expensive. Static fixtures already benefit from baking. Reserve the runtime path for lights or occluders that move, such as a dynamic lamp near a gate.
+
+![The cells arch in C2 and the same arch dressed with a grate and baked light in C8](images/point-shadow-reference.jpg)
+
+*The C2 arch → C8 gate shows the kind of local occluder a point light should respect. The C8 frame uses a static bake. Test the requested runtime feature with the gate or light in motion.*
+
+## Medusa city pilot
+
+Medusa is my own campaign. In J21 I added visible fires, local pools of light, translucent dressing and mist using existing OpenYAMM map features. In J23 I tightened the pools, tuned board and masonry materials, and kept the dark span between crossings. The bridge C–D comparison uses the same camera looking from C.
+
+![Medusa bridge C–D before the city lighting pass and after J23 at the same camera](images/medusa-bridge.gif)
+
+[Original city](images/city-before.jpg) · [J21 first lighting pass](images/city-after.jpg) · [J23 second pass](images/city-j23.jpg)
+
+## Liquids
+
+J29 compared the Arx Libertatis lake and waterfall against the stock OpenYAMM water path on the private test scene. OpenYAMM's lake has broader grey-blue waves and shows more reflected cave shape with planar reflections enabled. The Arx waterfall reads as a dark, finely broken sheet. The OpenYAMM recipe uses brighter bands with more visible transitions between faces. The camera angles were matched before OpenYAMM snapped the camera to floor geometry. Phase, lighting and composition can differ across the captures.
+
+![Lake and waterfall in Arx Libertatis, then OpenYAMM with planar reflections on and off](images/liquids-comparison.jpg)
+
+*Compare reflections off → on (right → centre), then use Arx Libertatis (left) as an appearance reference. Watch the pool for reflection changes and the falling sheet for differences in blending.*
+
+1. Add optional coverage, dark blending, band width and foam controls for falling water, with a continuous UV phase across faces.
+2. Let authors mark a landing point or line that ties together drops, ripples, local mist and sound under a per-source budget.
+3. Let the importer group a nearly flat lake into one planar reflection surface while preserving its shoreline and distinct levels.
+4. Project the existing caustics onto underwater room surfaces within the liquid bounds.
+
+[Additional Arx liquid reference views](images/liquids-libertatis.jpg) · [J29 research and acceptance cases](research/LIQUIDS.md)
+
+## Research and patches
+
+The research notes are in **Russian**. Start with the [research overview](research/README.md) or the [test stand and capture notes](research/lab/README.md). The notes use `<local>/…` for private inputs and paths from the original experiments.
+
+| Topic | Notes |
+| --- | --- |
+| Renderer comparison | [Arx techniques](research/ARX_TECHNIQUES.md), [OpenYAMM renderer](research/OPENYAMM_NOW.md), [feature matrix](research/MATRIX.md) |
+| Map authoring | [Medusa lighting plan](research/PLAN.md), [lighting and materials rules](research/RULES.md) |
+| Engine experiments | [directional bake research](research/DIRECTIONAL_BAKE.md), [upscalers](research/UPSCALERS.md), [liquids](research/LIQUIDS.md) |
+| Prototype | [Six patches and review instructions](patches/PR.md) |
+
+The request focuses on lighting and keeps OpenYAMM's existing bgfx backend approach. DLSS, FSR, frame generation and a separate DirectX 11 renderer were outside the lighting proposals.
+
+Claude and Codex assisted with source review, the test stand and documentation.
+
+## License and screenshots
+
+The text and code are licensed under the [GNU General Public License v3](LICENSE), matching OpenYAMM. The Arx Fatalis screenshots and captures are illustrations from my purchased copy, provided solely for visual comparison. The screenshot notice is separate from the GPLv3 grant for text and code. Game data, including original assets and HD packs, is not distributed here.

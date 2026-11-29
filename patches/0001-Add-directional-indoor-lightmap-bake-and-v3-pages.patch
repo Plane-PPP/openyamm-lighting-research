@@ -1,0 +1,726 @@
+From 565c8242e94db96d21bdf4a6c80de0a304d62305 Mon Sep 17 00:00:00 2001
+From: Codex <redacted>
+Date: Sat, 28 Nov 2026 22:46:21 +0000
+Subject: [PATCH 1/6] Add directional indoor lightmap bake and v3 pages
+
+---
+ game/indoor/IndoorBakedLighting.cpp      |  50 ++++--
+ game/indoor/IndoorBakedLighting.h        |   6 +-
+ tests/IndoorBakedLightingTests.cpp       |  96 ++++++++---
+ tools/lighting/bake_indoor.py            | 194 +++++++++++++++++++----
+ tools/lighting/indoor_bake_brightness.py |  21 ++-
+ tools/package_runtime_assets.py          |  12 +-
+ 6 files changed, 303 insertions(+), 76 deletions(-)
+
+diff --git a/game/indoor/IndoorBakedLighting.cpp b/game/indoor/IndoorBakedLighting.cpp
+index cf3863ebc..ce4aada53 100644
+--- a/game/indoor/IndoorBakedLighting.cpp
++++ b/game/indoor/IndoorBakedLighting.cpp
+@@ -20,7 +20,10 @@ constexpr std::array<uint8_t, 8> IndoorLightingMagic = {'O', 'Y', 'I', 'L', 'I',
+ constexpr uint32_t IndoorLightingVersion = 1;
+ // Pages in pairs: the static light, then the open air's (daylightPages).
+ constexpr uint32_t IndoorLightingDaylightVersion = 2;
++constexpr uint32_t IndoorLightingDirectionalVersion = 3;
+ constexpr uint32_t HeaderSize = 64;
++constexpr uint32_t DirectionalHeaderSize = 68;
++constexpr uint32_t PageHasDaylight = 0x01;
+ constexpr uint32_t PageRecordSize = 16;
+ constexpr uint32_t FaceRecordSize = 36;
+ constexpr uint32_t SectorRecordSize = 12;
+@@ -171,11 +174,20 @@ std::optional<IndoorBakedLighting> loadIndoorBakedLighting(
+         return fail("not an indoor lighting file");
+     }
+     const uint32_t version = readU32(bytes, 8);
+-    if ((version != IndoorLightingVersion && version != IndoorLightingDaylightVersion) || readU32(bytes, 12) != HeaderSize)
++    const bool hasDirection = version == IndoorLightingDirectionalVersion;
++    const uint32_t headerSize = hasDirection ? DirectionalHeaderSize : HeaderSize;
++    if ((version != IndoorLightingVersion && version != IndoorLightingDaylightVersion && !hasDirection)
++        || bytes.size() < headerSize || readU32(bytes, 12) != headerSize)
+     {
+-        return fail("unsupported indoor lighting version");
++        return fail("unsupported indoor lighting version or header size");
+     }
+-    const bool daylightPairs = version == IndoorLightingDaylightVersion;
++    const uint32_t pageFlags = hasDirection ? readU32(bytes, HeaderSize) : 0;
++    if ((pageFlags & ~PageHasDaylight) != 0)
++    {
++        return fail("invalid indoor lighting page flags");
++    }
++    const bool hasDaylight = version == IndoorLightingDaylightVersion || (pageFlags & PageHasDaylight) != 0;
++    const uint32_t pageStride = 1u + uint32_t(hasDaylight) + uint32_t(hasDirection);
+     if (readU32(bytes, 60) != bytes.size())
+     {
+         return fail("indoor lighting length does not match the file");
+@@ -202,11 +214,11 @@ std::optional<IndoorBakedLighting> loadIndoorBakedLighting(
+         return fail("face or sector count does not match the map (stale): re-bake the map");
+     }
+     if (pageCount == 0 || pageCount >= IndoorBakedLightingFace::NoPage || dependencyCount == 0
+-        || dependencyCount > 100000 || (daylightPairs && pageCount % 2 != 0))
++        || dependencyCount > 100000 || pageCount % pageStride != 0)
+     {
+         return fail("invalid indoor lighting page or dependency count");
+     }
+-    if (pageOffset != HeaderSize
++    if (pageOffset != headerSize
+         || uint64_t(faceOffset) != uint64_t(pageOffset) + uint64_t(pageCount) * PageRecordSize
+         || uint64_t(sectorOffset) != uint64_t(faceOffset) + uint64_t(faceCount) * FaceRecordSize
+         || uint64_t(dependencyOffset) != uint64_t(sectorOffset) + uint64_t(sectorCount) * SectorRecordSize
+@@ -217,7 +229,7 @@ std::optional<IndoorBakedLighting> loadIndoorBakedLighting(
+ 
+     // Pages: adjacent payloads in page order, the last ending at the file's end.
+     uint64_t expectedPixelOffset = pixelOffset;
+-    result.pages.reserve(pageCount);
++    result.pages.reserve(pageCount / pageStride);
+     for (uint32_t pageIndex = 0; pageIndex < pageCount; ++pageIndex)
+     {
+         const size_t record = pageOffset + size_t(pageIndex) * PageRecordSize;
+@@ -241,18 +253,24 @@ std::optional<IndoorBakedLighting> loadIndoorBakedLighting(
+         }
+         page.rle.assign(bytes.begin() + payloadOffset, bytes.begin() + payloadOffset + payloadBytes);
+         expectedPixelOffset = uint64_t(payloadOffset) + payloadBytes;
+-        if (daylightPairs && pageIndex % 2 != 0)
++        const uint32_t pageLayer = pageIndex % pageStride;
++        if (pageLayer == 0)
++        {
++            result.pages.push_back(std::move(page));
++            continue;
++        }
++        const IndoorBakedLightingPage &staticPage = result.pages.back();
++        if (page.width != staticPage.width || page.height != staticPage.height)
++        {
++            return fail("indoor lighting auxiliary page size differs from its base page");
++        }
++        if (hasDaylight && pageLayer == 1)
+         {
+-            const IndoorBakedLightingPage &staticPage = result.pages.back();
+-            if (page.width != staticPage.width || page.height != staticPage.height)
+-            {
+-                return fail("indoor lighting daylight page size differs from its page");
+-            }
+             result.daylightPages.push_back(std::move(page));
+         }
+         else
+         {
+-            result.pages.push_back(std::move(page));
++            result.directionPages.push_back(std::move(page));
+         }
+     }
+     if (expectedPixelOffset != bytes.size())
+@@ -271,12 +289,12 @@ std::optional<IndoorBakedLighting> loadIndoorBakedLighting(
+         {
+             return fail("invalid indoor lighting face flags");
+         }
+-        // Version 2: a face references its pair's first record.
+-        if (page != face.NoPage && (page >= pageCount || (daylightPairs && page % 2 != 0)))
++        // A face references its group's RGBM record. Draw batches use the logical index.
++        if (page != face.NoPage && (page >= pageCount || page % pageStride != 0))
+         {
+             return fail("indoor lighting face references a missing page");
+         }
+-        face.page = page != face.NoPage && daylightPairs ? uint16_t(page / 2) : page;
++        face.page = page == face.NoPage ? page : uint16_t(page / pageStride);
+         for (size_t component = 0; component < 4; ++component)
+         {
+             face.uAxis[component] = readFloat(bytes, record + 4 + component * 4);
+diff --git a/game/indoor/IndoorBakedLighting.h b/game/indoor/IndoorBakedLighting.h
+index 3a2d48c77..04264c188 100644
+--- a/game/indoor/IndoorBakedLighting.h
++++ b/game/indoor/IndoorBakedLighting.h
+@@ -20,7 +20,7 @@ struct IndoorBakedLightingPage
+ {
+     uint32_t width = 0;
+     uint32_t height = 0;
+-    // RLE spans of BGRM texels (BakedLightingFormat::decodeRle), validated at load and decoded for upload.
++    // RLE spans of BGRM or signed-moment BGRA texels (BakedLightingFormat::decodeRle), validated at load and decoded for upload.
+     std::vector<uint8_t> rle;
+ 
+     std::vector<uint32_t> decodePixels() const;
+@@ -87,8 +87,10 @@ struct IndoorBakedLighting
+     // Version 2 (a map open to the sky, devdocs/INDOOR_BAKED_LIGHTING.md "Daylight pages"): per page, the share of its
+     // light that is the open air's (ambient and sun at noon), the same size; `pages` then holds the rest (lamps,
+     // interiors). Noon light is the sum; the renderer scales the daylight share by the time of day on the faces of
+-    // sectors open to the sky. Empty for version 1 (every other bake).
++    // sectors open to the sky. Empty for bakes without a separate daylight share.
+     std::vector<IndoorBakedLightingPage> daylightPages;
++    // Version 3: the signed BLV-world direct-light moment, one matching page per RGBM page.
++    std::vector<IndoorBakedLightingPage> directionPages;
+     // One per BLV face, in face order.
+     std::vector<IndoorBakedLightingFace> faces;
+     // Per sector: the bake's bounce and ambient floor averaged over the sector's surfaces (RGB, lighting units). Actors,
+diff --git a/tests/IndoorBakedLightingTests.cpp b/tests/IndoorBakedLightingTests.cpp
+index 703c4f689..323753552 100644
+--- a/tests/IndoorBakedLightingTests.cpp
++++ b/tests/IndoorBakedLightingTests.cpp
+@@ -5,6 +5,7 @@
+ #include "game/maps/MapDeltaData.h"
+ #include "game/render/lighting/BakedLightingFormat.h"
+ 
++#include <array>
+ #include <cstdint>
+ #include <cstring>
+ #include <string>
+@@ -60,41 +61,48 @@ IndoorMapData makeMapData()
+     return mapData;
+ }
+ 
+-// daylightPairs: version 2, the page followed by its daylight page (another two-texel span).
+-std::vector<uint8_t> makeLightingBytes(const std::vector<uint8_t> &geometryBytes, bool daylightPairs = false)
++std::vector<uint8_t> makeLightingBytes(const std::vector<uint8_t> &geometryBytes, bool daylight = false,
++    bool directional = false)
+ {
+     const std::string dependency = "worlds/mm9/maps/test.blv";
+-    // One repeat span of two identical BGRM texels.
+-    const std::vector<uint8_t> payload = {0x81, 0x40, 0x80, 0xff, 0x10};
+-    const std::vector<uint8_t> daylightPayload = {0x81, 0x20, 0x20, 0x20, 0x08};
+-    const uint32_t pageCount = daylightPairs ? 2 : 1;
+-    constexpr uint32_t PageOffset = 64;
+-    const uint32_t faceOffset = PageOffset + 16 * pageCount;
++    // Each page payload repeats two identical BGRA texels.
++    std::vector<std::array<uint8_t, 5>> payloads = {{0x81, 0x40, 0x80, 0xff, 0x10}};
++    if (daylight)
++    {
++        payloads.push_back({0x81, 0x20, 0x20, 0x20, 0x08});
++    }
++    if (directional)
++    {
++        payloads.push_back({0x81, 0x80, 0xa0, 0x23, 0xff});
++    }
++    constexpr uint32_t PayloadBytes = 5;
++    const uint32_t pageCount = uint32_t(payloads.size());
++    const uint32_t pageOffset = directional ? 68 : 64;
++    const uint32_t faceOffset = pageOffset + 16 * pageCount;
+     const uint32_t sectorOffset = faceOffset + 2 * 36;
+     const uint32_t dependencyOffset = sectorOffset + 12;
+     const uint32_t pixelOffset = dependencyOffset + 12 + uint32_t(dependency.size());
+-    const uint32_t fileSize =
+-        pixelOffset + uint32_t(payload.size()) + (daylightPairs ? uint32_t(daylightPayload.size()) : 0);
++    const uint32_t fileSize = pixelOffset + pageCount * PayloadBytes;
+ 
+     std::vector<uint8_t> bytes = {'O', 'Y', 'I', 'L', 'I', 'T', '1', 0};
+-    appendU32(bytes, daylightPairs ? 2 : 1);
+-    appendU32(bytes, 64);
++    appendU32(bytes, directional ? 3 : daylight ? 2 : 1);
++    appendU32(bytes, pageOffset);
+     appendU64(bytes, OpenYAMM::Game::BakedLightingFormat::contentHash(geometryBytes));
+-    for (uint32_t value : {2u, 1u, pageCount, 1u, PageOffset, faceOffset, sectorOffset, dependencyOffset, pixelOffset,
++    for (uint32_t value : {2u, 1u, pageCount, 1u, pageOffset, faceOffset, sectorOffset, dependencyOffset, pixelOffset,
+              fileSize})
+     {
+         appendU32(bytes, value);
+     }
+-    appendU32(bytes, 2);
+-    appendU32(bytes, 1);
+-    appendU32(bytes, pixelOffset);
+-    appendU32(bytes, uint32_t(payload.size()));
+-    if (daylightPairs)
++    if (directional)
++    {
++        appendU32(bytes, daylight ? 1 : 0);
++    }
++    for (uint32_t index = 0; index < pageCount; ++index)
+     {
+         appendU32(bytes, 2);
+         appendU32(bytes, 1);
+-        appendU32(bytes, pixelOffset + uint32_t(payload.size()));
+-        appendU32(bytes, uint32_t(daylightPayload.size()));
++        appendU32(bytes, pixelOffset + index * PayloadBytes);
++        appendU32(bytes, PayloadBytes);
+     }
+     // Face 0: page 0, u = x / 64 + 0.25, v = y / 32.
+     appendU16(bytes, 0);
+@@ -116,10 +124,9 @@ std::vector<uint8_t> makeLightingBytes(const std::vector<uint8_t> &geometryBytes
+     appendU32(bytes, uint32_t(dependency.size()));
+     appendU64(bytes, 0x1234);
+     bytes.insert(bytes.end(), dependency.begin(), dependency.end());
+-    bytes.insert(bytes.end(), payload.begin(), payload.end());
+-    if (daylightPairs)
++    for (const auto &payload : payloads)
+     {
+-        bytes.insert(bytes.end(), daylightPayload.begin(), daylightPayload.end());
++        bytes.insert(bytes.end(), payload.begin(), payload.end());
+     }
+     REQUIRE(bytes.size() == fileSize);
+     return bytes;
+@@ -181,6 +188,49 @@ TEST_CASE("indoor baked lighting version 2 pairs each page with its daylight pag
+     CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(otherSize, geometry, makeMapData(), error).has_value());
+ }
+ 
++TEST_CASE("indoor baked lighting version 3 pairs direction with base and optional daylight")
++{
++    const std::vector<uint8_t> geometry = {1, 2, 3, 4};
++    const IndoorMapData mapData = makeMapData();
++    std::string error;
++    constexpr uint32_t PageOffset = 68;
++
++    for (bool daylight : {false, true})
++    {
++        const std::vector<uint8_t> bytes = makeLightingBytes(geometry, daylight, true);
++        const std::optional<IndoorBakedLighting> lighting =
++            OpenYAMM::Game::loadIndoorBakedLighting(bytes, geometry, mapData, error);
++        REQUIRE_MESSAGE(lighting.has_value(), error);
++        REQUIRE(lighting->pages.size() == 1);
++        REQUIRE(lighting->directionPages.size() == 1);
++        CHECK(lighting->daylightPages.size() == size_t(daylight));
++        CHECK(lighting->pages[0].decodePixels() == std::vector<uint32_t>{0x10ff8040u, 0x10ff8040u});
++        CHECK(lighting->directionPages[0].decodePixels() == std::vector<uint32_t>{0xff23a080u, 0xff23a080u});
++        CHECK(IndoorBakedLighting::facePage(&*lighting, true, 0) == 0);
++
++        const uint32_t directionRecord = PageOffset + (daylight ? 2 : 1) * 16;
++        std::vector<uint8_t> bad = bytes;
++        putU32(bad, 64, 2);  // Unknown page flags.
++        CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(bad, geometry, mapData, error).has_value());
++
++        bad = bytes;
++        putU32(bad, directionRecord + 4, 2);  // Direction page has the wrong height.
++        CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(bad, geometry, mapData, error).has_value());
++
++        bad = bytes;
++        bad[directionRecord + 16] = 1;  // The face points into an auxiliary layer.
++        CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(bad, geometry, mapData, error).has_value());
++
++        bad = bytes;
++        bad[bad.size() - 5] = 0x82;  // A run exceeds the direction page's size.
++        CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(bad, geometry, mapData, error).has_value());
++
++        bad = bytes;
++        bad.resize(67);
++        CHECK_FALSE(OpenYAMM::Game::loadIndoorBakedLighting(bad, geometry, mapData, error).has_value());
++    }
++}
++
+ TEST_CASE("indoor baked lighting of other geometry is stale and ignored")
+ {
+     const std::vector<uint8_t> geometry = {1, 2, 3, 4};
+diff --git a/tools/lighting/bake_indoor.py b/tools/lighting/bake_indoor.py
+index ff20ae41e..cfcf9ebac 100644
+--- a/tools/lighting/bake_indoor.py
++++ b/tools/lighting/bake_indoor.py
+@@ -21,6 +21,7 @@ import argparse
+ import hashlib
+ import json
+ import math
++import os
+ from pathlib import Path
+ import re
+ import struct
+@@ -41,6 +42,9 @@ from bake_assets import bake_texture_paths, dependency_name, liquid_face_colours
+ MAGIC = b'OYILIT1\0'
+ VERSION = 1
+ HEADER = 64
++DIRECTIONAL_VERSION = 3
++DIRECTIONAL_HEADER = 68
++LUMA = np.array([0.2126, 0.7152, 0.0722], dtype=np.float32)
+ NO_PAGE = 0xffff
+ # The face attribute of an indoor sky face (FaceEnums.h IndoorSky): it shows the sky, so it neither casts nor receives.
+ INDOOR_SKY = 0x00400000
+@@ -369,7 +373,7 @@ def make_mesh(name, faces, materials, with_uv=False):
+     return obj
+ 
+ 
+-def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights, emitters):
++def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights, emitters, directional):
+     bpy.ops.object.select_all(action='SELECT')
+     bpy.ops.object.delete(use_global=False)
+     blender_scene = bpy.context.scene
+@@ -381,7 +385,7 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+     blender_scene.cycles.glossy_bounces = 0
+     blender_scene.cycles.transmission_bounces = 0
+     blender_scene.render.threads_mode = 'FIXED'
+-    blender_scene.render.threads = 16
++    blender_scene.render.threads = int(os.environ.get('SAFE_HEAVY_JOBS', '4'))
+     blender_scene.world.use_nodes = True
+     blender_scene.world.node_tree.nodes['Background'].inputs[1].default_value = 0
+ 
+@@ -414,7 +418,9 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+                 # colour scatters alpha of the light (alpha = opacity x the texture's mean alpha) and the rest passes
+                 # straight through, so a pane between two rooms lets light (and shadow rays) through. The diffuse
+                 # bake divides by the diffuse weight, so the pane's own lightmap is the light arriving at it.
+-                alpha = min(max(translucency['opacity'] * texture_alpha(texture_paths[texture.lower()]), 0.0), 1.0)
++                texture_path = texture_paths.get(texture.lower())
++                texture_opacity = texture_alpha(texture_path) if texture_path is not None else 1.0
++                alpha = min(max(translucency['opacity'] * texture_opacity, 0.0), 1.0)
+                 bsdf.inputs['Base Color'].default_value = tuple(
+                     a * t for a, t in zip(albedo, translucency['tint'])) + (1,)
+                 nodes, links = mat.node_tree.nodes, mat.node_tree.links
+@@ -450,10 +456,11 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+     light_objects = [light_material(light, profile, scene['light_scale']) for light in lights]
+     # Every visible face casts and bounces: receivers in the pose they are baked in (a baked mover in its stored pose),
+     # the other doors in their load pose.
++    charted = {member['face']['index'] for chart in charts for member in chart['members']}
+     casters = [(f['points'], material(f['texture'], translucency=f.get('translucency'),
+                                       no_shadow=f['index'] in shadowless), None)
+                for f in scene['faces']
+-               if f['visible'] and not f['attributes'] & INDOOR_SKY and not is_receiver(f)]
++               if f['visible'] and not f['attributes'] & INDOOR_SKY and f['index'] not in charted]
+     if casters:
+         make_mesh('movers', casters, materials)
+ 
+@@ -488,14 +495,16 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+         bake.use_pass_color = False
+         bake.margin = profile['padding']
+         bake.margin_type = 'EXTEND'
+-        for term in TERMS + (SKY_TERMS if emissive else []):
++        terms = [(term, None) for term in TERMS + (SKY_TERMS if emissive else [])]
++        terms += [(f'direction_{index}', light_objects[index]) for index in directional]
++        for term, source in terms:
+             # The lamps' passes, then the emitters' (sky light): each with the other's sources off.
+             sky = term in SKY_TERMS
+-            for obj in light_objects:
+-                obj.hide_render = sky
++            for lamp in light_objects:
++                lamp.hide_render = sky or (source is not None and source != lamp)
+             for bsdf, strength in emissive:
+                 bsdf.inputs['Emission Strength'].default_value = strength if sky else 0
+-            bake.use_pass_direct = term in ('direct', 'sky_direct')
++            bake.use_pass_direct = term in ('direct', 'sky_direct') or source is not None
+             bake.use_pass_indirect = term in ('indirect', 'sky_indirect')
+             target.pixels.foreach_set(np.zeros(width * height * 4, dtype=np.float32))
+             start = time.monotonic()
+@@ -504,7 +513,8 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+             target.pixels.foreach_get(pixels)
+             pixels = pixels.reshape(height, width, 4)
+             np.save(out / f'page_{page}_{term}.npy', pixels)
+-            passes[(page, term)] = pixels
++            if source is None:
++                passes[(page, term)] = pixels
+             print('BAKED', page, term, f'{width}x{height}', round(time.monotonic() - start, 1), 's',
+                   float(pixels[:, :, :3].max()), flush=True)
+         bpy.data.images.remove(target)
+@@ -557,11 +567,81 @@ def exposure_scale(raws, colours, masks, caps, weights, profile):
+     return round(low, 4)
+ 
+ 
+-def compose(scene, charts, dimensions, profile, passes, colour_of):
+-    """Final lighting pages, the per-sector actor ambient (renderer lighting units) and the rendered statistics.
++def directional_indices(selectors, scene_lights, extra_lights):
++    """Resolve exported static source IDs and zero-based bake-only indices."""
++    selected = {}
++    for selector in selectors:
++        kind, _, identifier = selector.partition(':')
++        candidates = []
++        if identifier.isdecimal():
++            value = int(identifier)
++            if kind == 'scene':
++                candidates = [i for i, light in enumerate(scene_lights) if light['source'] == value]
++            elif kind == 'extra' and value < len(extra_lights):
++                candidates = [len(scene_lights) + value]
++        if len(candidates) != 1 or candidates[0] in selected:
++            raise ValueError(f'Unknown, ambiguous or repeated directional source: {selector}')
++        index = candidates[0]
++        selected[index] = (scene_lights + extra_lights)[index]['position']
++    return selected
++
++
++def directional_page(page, charts, ids, coverage, raw, lighting, scale, padding, directional, out):
++    """Weighted direct-light moment, in BLV world axes, including Cycles' chart-local bake margin."""
++    height, width = ids.shape
++    positions = np.zeros((height, width, 3), dtype=np.float32)
++    valid = np.zeros((height, width), dtype=bool)
++    for index, chart in enumerate(charts):
++        if (chart['page'] != page or chart['emitter'] is not None or chart['translucent']
++                or any(m['face']['mover'] or m['face'].get('liquid', False)
++                       or m['face']['texture'].lower() in LIQUID_ALBEDO for m in chart['members'])):
++            continue
++        x, y, w, h = chart['rect']
++        rows = slice(max(0, y - padding), y + h + padding)
++        cols = slice(max(0, x - padding), x + w + padding)
++        mask = (ids[rows, cols] == index) & (coverage[rows, cols] > 0)
++        member = chart['members'][0]
++        normal = np.asarray(member['normal'], dtype=np.float32)
++        u, v = np.asarray([chart['axis_u'], chart['axis_v']], dtype=np.float32)
++        du = chart['lo'][0] + (np.arange(width)[cols] - x) * chart['span'][0] / (w - 1)
++        dv = chart['lo'][1] + (np.arange(height)[rows] - y) * chart['span'][1] / (h - 1)
++        points = (du[None, :, None] * u + dv[:, None, None] * v
++                  + np.dot(member['points'][0], normal) * normal)
++        positions[rows, cols][mask] = points[mask]
++        valid[rows, cols] |= mask
++
++    # Apply the same exposure and channel clipping as RGBM to the isolated direct passes.
++    keep = np.clip(lighting[valid] / np.maximum(raw[valid], 1e-8), 0, 1)
++    total = np.zeros(np.count_nonzero(valid), dtype=np.float32)
++    moment = np.zeros((len(total), 3), dtype=np.float32)
++    points = positions[valid]
++    for index, position in directional.items():
++        pixels = np.load(out / f'page_{page}_direction_{index}.npy', mmap_mode='r')
++        direct = np.maximum(pixels[valid, :3], 0) * keep * scale
++        weight = direct @ LUMA
++        offset = np.asarray(position, dtype=np.float32) - points
++        distance = np.linalg.norm(offset, axis=1)
++        moment += offset * (weight / np.maximum(distance, 1e-8))[:, None]
++        total += weight
++    denominator = np.maximum(np.maximum(lighting[valid] @ LUMA, total), 1e-8)
++    vectors = np.zeros_like(positions)
++    vectors[valid] = moment / denominator[:, None]
++    return vectors
++
++
++def encode_direction(vectors):
++    """Signed moment components in BGRA8 UNORM; (128, 128, 128, 255) is neutral."""
++    bgra = np.full((*vectors.shape[:2], 4), 255, dtype=np.uint8)
++    bgra[:, :, :3] = np.rint(128 + 127 * np.clip(vectors[:, :, ::-1], -1, 1))
++    return bgra.tobytes()
++
++
++def compose(scene, charts, dimensions, profile, passes, colour_of, directional=None, out=None):
++    """RGBM pages, per-sector actor ambient, rendered statistics and optional encoded direction pages.
+     colour_of(texture) is the texture's mean sRGB colour."""
+     ids = chart_ids(charts, dimensions, profile['padding'])
+     pages = []
++    directions = []
+     sector_sum = np.zeros((scene['sector_count'], 3))
+     sector_weight = np.zeros(scene['sector_count'])
+     floors = np.array([profile['ambient_scale'] * scene['sector_ambient'][chart['sector']] for chart in charts]
+@@ -618,6 +698,10 @@ def compose(scene, charts, dimensions, profile, passes, colour_of):
+         # (and a `rendered_limit` ceiling lower on bright textures).
+         lighting = np.minimum(scale * raw, caps[page])
+         lighting[ids[page] < 0] = 0
++        if directional:
++            vectors = directional_page(page, charts, ids[page], coverage, scale * raw, lighting,
++                                       scale * profile['direct_scale'], profile['padding'], directional, out)
++            directions.append(rle_bgra(encode_direction(vectors)))
+         # Translucent glass at least as bright as the profile's `glass` level for its texture (MM9's preprocessor
+         # lights a translucent surface from both sides, unshadowed; the bake gives a pane only its front's light).
+         for index, chart in enumerate(charts):
+@@ -658,14 +742,18 @@ def compose(scene, charts, dimensions, profile, passes, colour_of):
+     stats = {'exposure_scale': scale, 'rendered_mean': round(after[0], 1), 'rendered_clip': round(after[1], 2),
+              'unlimited_mean': round(before[0], 1), 'unlimited_clip': round(before[1], 2)}
+     print('RENDERED', json.dumps(stats), flush=True)
+-    return pages, sector_ambient, stats
++    return pages, sector_ambient, stats, directions
+ 
+ 
+-def write_lighting(path, scene, charts, dimensions, pages, sector_ambient, deps, geometry_hash):
++def write_lighting(path, scene, charts, dimensions, pages, sector_ambient, deps, geometry_hash,
++                   directions=()):
++    stride = 2 if directions else 1
++    header_size = DIRECTIONAL_HEADER if directions else HEADER
++    version = DIRECTIONAL_VERSION if directions else VERSION
+     faces = [None] * scene['face_count']
+     for chart in charts:
+         for member in chart['members']:
+-            faces[member['face']['index']] = (chart['page'], chart['u_axis'], chart['v_axis'])
++            faces[member['face']['index']] = (chart['page'] * stride, chart['u_axis'], chart['v_axis'])
+     face_records = b''.join(
+         struct.pack('<HH8f', NO_PAGE, 0, *([0.0] * 8)) if record is None
+         else struct.pack('<HH8f', record[0], 1, *record[1], *record[2]) for record in faces)
+@@ -675,8 +763,13 @@ def write_lighting(path, scene, charts, dimensions, pages, sector_ambient, deps,
+         encoded = name.encode()
+         dependency_records += struct.pack('<IQ', len(encoded), digest) + encoded
+     payloads = [rle_bgra(rgbm(page)) for page in pages]
+-    page_offset = HEADER
+-    face_offset = page_offset + 16 * len(pages)
++    if directions:
++        payloads = [payload for pair in zip(payloads, directions, strict=True) for payload in pair]
++        dimensions = [size for size in dimensions for _ in range(stride)]
++    if len(payloads) >= NO_PAGE:
++        raise ValueError('Indoor bake has too many physical pages')
++    page_offset = header_size
++    face_offset = page_offset + 16 * len(payloads)
+     sector_offset = face_offset + len(face_records)
+     dependency_offset = sector_offset + len(sector_records)
+     pixel_offset = dependency_offset + len(dependency_records)
+@@ -685,10 +778,12 @@ def write_lighting(path, scene, charts, dimensions, pages, sector_ambient, deps,
+     for (width, height), payload in zip(dimensions, payloads):
+         page_records += struct.pack('<4I', width, height, cursor, len(payload))
+         cursor += len(payload)
+-    header = MAGIC + struct.pack('<IIQ10I', VERSION, HEADER, geometry_hash, scene['face_count'],
+-                                 scene['sector_count'], len(pages), len(deps), page_offset, face_offset,
++    header = MAGIC + struct.pack('<IIQ10I', version, header_size, geometry_hash, scene['face_count'],
++                                 scene['sector_count'], len(payloads), len(deps), page_offset, face_offset,
+                                  sector_offset, dependency_offset, pixel_offset, cursor)
+-    assert len(header) == HEADER
++    if directions:
++        header += struct.pack('<I', 0)  # pageFlags: this baker folds sky lighting into base RGBM.
++    assert len(header) == header_size
+     data = header + page_records + face_records + sector_records + dependency_records + b''.join(payloads)
+     assert len(data) == cursor
+     path.write_bytes(data)
+@@ -719,7 +814,15 @@ def main():
+     parser.add_argument('--extra-lights', type=Path,
+                         help='JSON list of bake-only lights ({position, radius, color, alpha}, native units; '
+                              'with direction and fov (full cone, degrees): a spot)')
++    parser.add_argument('--directional', action='append', metavar='scene:ID|extra:INDEX',
++                        help='Isolate this static light in an extra Cycles direct pass per page (repeatable)')
++    parser.add_argument('--rgbm-only-output', type=Path,
++                        help='Also emit a version 1 file with the same RGBM lighting for older engines')
+     args = parser.parse_args(sys.argv[sys.argv.index('--') + 1:])
++    if args.directional and args.layout_only:
++        parser.error('--directional requires rendered passes')
++    if args.recompose and args.layout_only:
++        parser.error('--recompose requires rendered passes')
+     assets = args.assets.resolve()
+     extra_sources = [path.resolve() for path in args.sources]
+     profile = load_profile(args.profile, args.samples)
+@@ -739,6 +842,9 @@ def main():
+                                '--headless-export-indoor-bake-scene', profile['map'], str(scene_path)], cwd=ROOT,
+                               stdout=subprocess.DEVNULL)
+     scene = json.loads(scene_path.read_text())
++    output = out / Path(scene['geometry_path']).with_suffix('.lighting').name
++    if args.rgbm_only_output and args.rgbm_only_output.resolve() == output.resolve():
++        parser.error('--rgbm-only-output needs a separate file')
+     if scene['map'].lower() != profile['map'].lower():
+         raise ValueError('The exported scene is of another map')
+     deps = {}
+@@ -769,12 +875,24 @@ def main():
+     for light in extra_lights:
+         if light['radius'] <= 0 or len(light['position']) != 3 or len(light['color']) != 3:
+             raise ValueError('Invalid extra light: ' + json.dumps(light))
++    selectors_path = out / 'directional_sources.json'
++    receipt = out / 'directional_trace.json'
++    if not args.recompose:
++        receipt.unlink(missing_ok=True)
++    if args.recompose:
++        selectors = json.loads(selectors_path.read_text()) if selectors_path.exists() else []
++        if args.directional and args.directional != selectors:
++            raise ValueError('Directional sources changed since the saved passes')
++    else:
++        selectors = args.directional or []
++        selectors_path.write_text(json.dumps(selectors) + '\n')
++    directional = directional_indices(selectors, scene['lights'], extra_lights)
+     recipe = {'profile': profile, 'extra_lights': extra_lights, 'backend': bpy.app.version_string,
+               'producer_sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+               'geometry_helper_sha256': hashlib.sha256(
+                   Path(__file__).with_name('bake_geometry.py').read_bytes()).hexdigest()}
+-    (out / recipe_name.name).write_text(json.dumps(recipe, sort_keys=True, indent=2) + '\n')
+-    deps[str(recipe_name)] = fnv((out / recipe_name.name).read_bytes())
++    if directional:
++        recipe['directional'] = {'sources': selectors, 'codec': 'signed-moment-bgra8'}
+ 
+     emitters = classify_emitters(scene, profile)
+     charts, dimensions = build_charts(scene, profile, emitters)
+@@ -786,15 +904,31 @@ def main():
+     texture_paths, _ = bake_texture_paths(assets, scene['world'], extra_sources)
+     # A liquid without a picture bounces its liquids.yml colour.
+     liquid_colours, liquids_path = liquid_face_colours(assets, scene['world'])
++    LIQUID_ALBEDO.update(liquid_colours)
+     for texture in sorted({f['texture'].lower() for f in scene['faces']
+                            if f['visible'] and not f['attributes'] & INDOOR_SKY}):
+-        if texture not in texture_paths and texture in liquid_colours:
+-            LIQUID_ALBEDO[texture] = liquid_colours[texture]
++        if texture in liquid_colours and (directional or texture not in texture_paths):
+             dependency(liquids_path)
++        if texture not in texture_paths and texture in liquid_colours:
+             continue
+         if texture not in texture_paths:
+             raise ValueError('Missing authoritative bake material: ' + texture)
+         dependency(texture_paths[texture])
++    # Direction passes must describe the same UVs, casters, lights and sampling as the base passes.
++    if directional:
++        compose_keys = {'direct_scale', 'bounce_scale', 'ambient_scale', 'ambient_colour',
++                        'blur_radius', 'sky_scale', 'sky_bounce_scale', 'max_lighting', 'rendered_limit'}
++        trace = {'profile': {key: value for key, value in profile.items() if key not in compose_keys},
++                 'scene': hashlib.sha256(scene_path.read_bytes()).hexdigest(),
++                 'inputs': deps, 'sources': selectors, 'extra_lights': extra_lights,
++                 'backend': bpy.app.version_string, 'producer': recipe['producer_sha256'],
++                 'geometry_helper': recipe['geometry_helper_sha256']}
++        signature = hashlib.sha256(json.dumps(trace, sort_keys=True).encode()).hexdigest()
++        if args.recompose and (not receipt.exists() or json.loads(receipt.read_text())['sha256'] != signature):
++            raise ValueError('Directional trace inputs changed; bake again without --recompose')
++    (out / recipe_name.name).write_text(json.dumps(recipe, sort_keys=True, indent=2) + '\n')
++    deps[str(recipe_name)] = fnv((out / recipe_name.name).read_bytes())
++    directions = []
+     if args.layout_only:
+         # Flat mid grey on every chart (its padding too): the transfer replaces it with MM9's own lightmap texels and
+         # scales what remains to the MM9 light around it; the transfer also recomputes the actor ambient.
+@@ -815,7 +949,9 @@ def main():
+                       for page in range(len(dimensions)) for term in terms}
+         else:
+             passes = bake_passes(scene, charts, dimensions, profile, texture_paths, out,
+-                                 scene['lights'] + extra_lights, emitters)
++                                 scene['lights'] + extra_lights, emitters, directional)
++            if directional:
++                receipt.write_text(json.dumps({'sha256': signature}) + '\n')
+         bake_seconds = time.monotonic() - start
+         display = {}
+ 
+@@ -827,15 +963,19 @@ def main():
+                                     texture_display_colour(texture_paths[texture]))
+             return display[texture]
+ 
+-        pages, sector_ambient, rendered = compose(scene, charts, dimensions, profile, passes, colour_of)
+-    output = out / Path(scene['geometry_path']).with_suffix('.lighting').name
+-    compressed = write_lighting(output, scene, charts, dimensions, pages, sector_ambient, deps, geometry_hash)
++        pages, sector_ambient, rendered, directions = compose(
++            scene, charts, dimensions, profile, passes, colour_of, directional, out)
++    compressed = write_lighting(output, scene, charts, dimensions, pages, sector_ambient, deps, geometry_hash,
++                                directions)
++    if args.rgbm_only_output:
++        write_lighting(args.rgbm_only_output, scene, charts, dimensions, pages, sector_ambient, deps, geometry_hash)
+     report = {'profile': profile, 'blender': bpy.app.version_string, 'charts': len(charts),
+               'faces_lightmapped': sum(len(c['members']) for c in charts), 'face_count': scene['face_count'],
+               'movers_lightmapped': sum(1 for c in charts for m in c['members'] if m['face']['mover']),
+               'emitter_faces': len(emitters),
+               'translucent_faces': sum(1 for f in scene['faces'] if 'translucency' in f),
+               'lights': len(scene['lights']), 'extra_lights': len(extra_lights), 'pages': dimensions, 'texels': texels,
++              'directional_sources': selectors, 'directional_bytes': sum(map(len, directions)),
+               'compressed_bytes': compressed, 'output_bytes': output.stat().st_size,
+               'bake_seconds': round(bake_seconds, 1), 'recomposed': args.recompose,
+               'rendered': rendered,
+diff --git a/tools/lighting/indoor_bake_brightness.py b/tools/lighting/indoor_bake_brightness.py
+index ba349d5b4..27ffbf063 100644
+--- a/tools/lighting/indoor_bake_brightness.py
++++ b/tools/lighting/indoor_bake_brightness.py
+@@ -36,12 +36,23 @@ SAMPLE_AREA = 32.0 * 32.0
+ 
+ def read_lighting(path):
+     data = path.read_bytes()
+-    magic, _version, _header, _hash, face_count, _sectors, page_count, _deps, page_off, face_off = \
+-        struct.unpack_from('<8sIIQ6I', data, 0)[:10]
++    magic, version, header, _hash, face_count, _sectors, page_count, _deps, page_off, face_off = \
++        struct.unpack_from('<8sIIQ6I', data, 0)
+     if magic != b'OYILIT1\0':
+         raise ValueError(f'{path}: not an indoor lighting file')
++    if version not in (1, 2, 3) or header != (68 if version == 3 else 64):
++        raise ValueError(f'{path}: unsupported indoor lighting version or header size')
++    # Measure the base RGBM, excluding the separately scaled daylight and the signed direction.
++    stride = version
++    if version == 3:
++        flags, = struct.unpack_from('<I', data, 64)
++        if flags & ~1:
++            raise ValueError(f'{path}: invalid directional lighting page flags')
++        stride = 2 + (flags & 1)
++    if not page_count or page_count % stride:
++        raise ValueError(f'{path}: invalid indoor lighting page count')
+     pages = []
+-    for index in range(page_count):
++    for index in range(0, page_count, stride):
+         width, height, offset, size = struct.unpack_from('<4I', data, page_off + 16 * index)
+         payload = np.frombuffer(data, np.uint8, size, offset)
+         texels = np.empty((width * height, 4), np.uint8)
+@@ -61,7 +72,9 @@ def read_lighting(path):
+     faces = []
+     for index in range(face_count):
+         page, _flags, *axes = struct.unpack_from('<HH8f', data, face_off + 36 * index)
+-        faces.append(None if page == 0xFFFF else (page, np.array(axes[:4]), np.array(axes[4:])))
++        if page != 0xFFFF and (page >= page_count or page % stride):
++            raise ValueError(f'{path}: face references a missing base lighting page')
++        faces.append(None if page == 0xFFFF else (page // stride, np.array(axes[:4]), np.array(axes[4:])))
+     return pages, faces
+ 
+ 
+diff --git a/tools/package_runtime_assets.py b/tools/package_runtime_assets.py
+index bad89b09a..226d5c4fc 100644
+--- a/tools/package_runtime_assets.py
++++ b/tools/package_runtime_assets.py
+@@ -95,10 +95,14 @@ def indoor_lighting_dependencies(path):
+     version, header_size = struct.unpack_from("<II", data, 8)
+     (face_count, sector_count, page_count, dependency_count, page_offset, face_offset, sector_offset,
+      dependency_offset, pixel_offset, file_size) = struct.unpack_from("<10I", data, 24)
+-    # Version 2 pairs each lightmap page with its daylight page (devdocs/INDOOR_BAKED_LIGHTING.md); same sections.
+-    if version not in (1, 2) or header_size != 64:
+-        raise ValueError(f"Unsupported indoor lighting version: {path}")
+-    if (file_size != len(data) or page_offset != 64 or face_offset != page_offset + page_count * 16
++    expected_header = 68 if version == 3 else 64
++    if version not in (1, 2, 3) or header_size != expected_header or len(data) < header_size:
++        raise ValueError(f"Unsupported indoor lighting version or header size: {path}")
++    if version == 3:
++        flags, = struct.unpack_from("<I", data, 64)
++        if flags & ~1 or page_count % (2 + (flags & 1)):
++            raise ValueError(f"Invalid directional lighting page flags or count: {path}")
++    if (file_size != len(data) or page_offset != header_size or face_offset != page_offset + page_count * 16
+             or sector_offset != face_offset + face_count * 36 or dependency_offset != sector_offset + sector_count * 12
+             or not dependency_offset <= pixel_offset <= file_size):
+         raise ValueError(f"Invalid indoor lighting sections: {path}")
+-- 
+2.43.0
+

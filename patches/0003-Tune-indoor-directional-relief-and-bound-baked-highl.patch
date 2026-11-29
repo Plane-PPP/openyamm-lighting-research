@@ -1,0 +1,65 @@
+From f8cfaabc3a05731d8532362c2d7df15fef186c38 Mon Sep 17 00:00:00 2001
+From: Plane-PPP <redacted>
+Date: Sat, 28 Nov 2026 23:21:39 +0000
+Subject: [PATCH 3/6] Tune indoor directional relief and bound baked highlights
+
+---
+ devdocs/INDOOR_BAKED_LIGHTING.md       |  5 ++++-
+ game/shaders/fs_indoor_textured_lit.sc | 23 ++++++++++++++---------
+ 2 files changed, 18 insertions(+), 10 deletions(-)
+
+diff --git a/devdocs/INDOOR_BAKED_LIGHTING.md b/devdocs/INDOOR_BAKED_LIGHTING.md
+index b81c76bac..6d6af9205 100644
+--- a/devdocs/INDOOR_BAKED_LIGHTING.md
++++ b/devdocs/INDOOR_BAKED_LIGHTING.md
+@@ -250,7 +250,10 @@ On maps with v3 pages, `[video] directional_lightmaps = true` activates directio
+ opaque faces with full surface materials in the main view. `render directional_lightmaps on/off` switches it
+ during a run. The default is off. Direction needs one extra texture fetch and up to one GGX evaluation per
+ affected fragment. The directional textures use 4 bytes per texel and are uploaded on enable and released on
+-disable. The standard RGBM path is available if directional resources fail to load.
++disable. A signed tangent-plane perturbation adjusts the baked diffuse light around its original value. Its
++strength is limited at grazing angles and the flat normal preserves the base light. The GGX term uses the unboosted
++moment and a roughness floor, with a peak limit that preserves its color. The standard RGBM path is available if
++directional resources fail to load.
+ 
+ - **Load** (`MapAssetLoader`, BLV branch, full presentation only): `<map>.lighting` beside the map is parsed by
+   `loadIndoorBakedLighting`; a bake whose geometry hash or face/sector counts differ from the loaded BLV is **stale and
+diff --git a/game/shaders/fs_indoor_textured_lit.sc b/game/shaders/fs_indoor_textured_lit.sc
+index bc128f211..14a08ff91 100644
+--- a/game/shaders/fs_indoor_textured_lit.sc
++++ b/game/shaders/fs_indoor_textured_lit.sc
+@@ -223,17 +223,22 @@ vec3 surfaceIndoorColor(vec3 displayColor, SurfacePoint material, vec3 faceNorma
+     {
+         vec3 direction = moment / strength;
+         float flatFacing = max(dot(faceNormal, direction), 0.0);
+-        float detailedFacing = max(dot(material.normal, direction), 0.0);
+-        float weight = min(strength, 1.0) * smoothstep(0.02, 0.15, flatFacing);
+-        // The base bake already includes the face's angle. A flat material normal leaves its RGBM unchanged.
+-        float relight = clamp(1.0 + (detailedFacing - flatFacing) / max(flatFacing, 0.15), 0.0, 2.0);
+-        lighting = baked * mix(1.0, relight, weight) + daylight;
++        float facing = smoothstep(0.02, 0.15, flatFacing);
++        float weight = min(1.75 * strength, 1.0) * facing;
++        // RGBM already contains the flat response. Use the signed tangent perturbation so opposite slopes
++        // change the diffuse light in opposite directions, even when the lamp grazes the wall.
++        vec3 relief = material.normal - faceNormal * dot(material.normal, faceNormal);
++        float contrast = clamp(1.35 * dot(relief, direction) / max(flatFacing, 0.32), -0.45, 0.45);
++        lighting = baked * (1.0 + weight * contrast) + daylight;
+         vec3 halfDirection = view + direction;
+-        if (weight > 0.0 && dot(halfDirection, halfDirection) > 0.000001)
++        if (facing > 0.0 && dot(halfDirection, halfDirection) > 0.000001)
+         {
+-            // A single moment approximates several sources; limit the highlight's peak.
+-            specular = min(baked, vec3_splat(2.0)) * (0.25 * weight)
+-                * surfaceSpecular(material.normal, view, direction, max(material.roughness, 0.25), f0);
++            // Use the original moment energy for the highlight. Limit the peak without changing its hue.
++            vec3 highlight = min(baked, vec3_splat(2.0)) * (0.25 * min(strength, 1.0) * facing)
++                * surfaceSpecular(material.normal, view, direction, max(material.roughness, 0.42), f0);
++            float peak = max(highlight.r, max(highlight.g, highlight.b));
++            float limit = 0.018 / max(1.0, SURFACE_PI * u_surfaceMaterial.z);
++            specular = highlight * min(1.0, limit / max(peak, 0.00001));
+         }
+     }
+ #else
+-- 
+2.43.0
+

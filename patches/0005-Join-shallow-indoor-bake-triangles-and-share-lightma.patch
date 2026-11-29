@@ -1,0 +1,460 @@
+From 3715b4263e388dcbe0a1576f901699a440564c30 Mon Sep 17 00:00:00 2001
+From: Plane-PPP <redacted>
+Date: Sat, 28 Nov 2026 23:59:53 +0000
+Subject: [PATCH 5/6] Join shallow indoor bake triangles and share lightmap
+ filtering
+
+---
+ devdocs/INDOOR_BAKED_LIGHTING.md     |   6 ++
+ game/indoor/IndoorRenderer.cpp       |   9 ++-
+ tools/lighting/bake_geometry.py      | 107 +++++++++++++++++++++++++++
+ tools/lighting/bake_indoor.py        | 106 ++++++++++++++++++--------
+ tools/lighting/test_bake_geometry.py |  32 +++++++-
+ 5 files changed, 223 insertions(+), 37 deletions(-)
+
+diff --git a/devdocs/INDOOR_BAKED_LIGHTING.md b/devdocs/INDOOR_BAKED_LIGHTING.md
+index 8e4dab131..f23061d7d 100644
+--- a/devdocs/INDOOR_BAKED_LIGHTING.md
++++ b/devdocs/INDOOR_BAKED_LIGHTING.md
+@@ -62,6 +62,12 @@ Profile keys (JSON in `tools/lighting/baked_indoors/profiles/`, defaults in brac
+ `ambient_colour` ([1, 1, 1]), `shadowless_faces` (none), `rendered_limit` (none); read by
+ `dungeon/lighting.py`: `dirlights` (false), `texture_lights` (one per brush).
+ 
++**Continuous triangle charts (`continuous_charts`, false by default).** Static opaque triangles that share
++an edge can use one projected chart, including slightly uneven walls and floors. Chart growth checks orientation,
++depth, extent and UV overlap. Cycles samples the original triangles. The baker fills up to `padding` texels from
++the closest covered texel in the same chart, using that texel for both RGBM and direction. Direction, RGBM and
++daylight use the same lightmap filtering setting and one mip level in the game.
++
+ **Shadowless faces (`shadowless_faces`, 2026-10-31).** BLV face indices whose bake material is transparent to shadow
+ rays: they are lit, bounce light and receive their own lightmap, but cast no shadow. MM9's world models (its
+ DestructableBrush pillars) cast none in its lightmaps, and a face a script can hide (`evt.SetFacetBit`) would otherwise
+diff --git a/game/indoor/IndoorRenderer.cpp b/game/indoor/IndoorRenderer.cpp
+index 1400cc812..8bcc5b318 100644
+--- a/game/indoor/IndoorRenderer.cpp
++++ b/game/indoor/IndoorRenderer.cpp
+@@ -11441,14 +11441,14 @@ bool IndoorRenderer::submitTexturedFaces(const TexturedDrawGroup &group, const I
+     {
+         bgfx::setVertexBuffer(1, group.lightmapUvBufferHandle, 0, group.vertexCount);
+         bindTexture(1, m_lightmapSamplerHandle, m_lightmapTextureHandles[size_t(lightmapPage)],
+-            TextureFilterProfile::Lightmap, BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
++            TextureFilterProfile::Lightmap, IndoorLightmapSamplerFlags);
+         // The page's daylight share (a version 2 bake); without one the shader skips it (u_indoorBakedDaylight[0].w
+         // 0) and the sampler takes the page itself, so no stage is left unbound.
+         const bool daylightPage = size_t(lightmapPage) < m_daylightmapTextureHandles.size();
+         bindTexture(2, m_daylightmapSamplerHandle,
+             daylightPage ? m_daylightmapTextureHandles[size_t(lightmapPage)]
+                          : m_lightmapTextureHandles[size_t(lightmapPage)],
+-            TextureFilterProfile::Lightmap, BGFX_SAMPLER_U_CLAMP | BGFX_SAMPLER_V_CLAMP);
++            TextureFilterProfile::Lightmap, IndoorLightmapSamplerFlags);
+         std::array<float, 12> bakedDaylight = m_frameBakedDaylight;
+         bakedDaylight[3] = daylightPage ? 1.0f : 0.0f;
+         bgfx::setUniform(m_indoorBakedDaylightUniformHandle, bakedDaylight.data(), 3);
+@@ -11611,8 +11611,9 @@ bool IndoorRenderer::submitTexturedFaces(const TexturedDrawGroup &group, const I
+             && bgfx::isValid(directionalProgram) && bgfx::isValid(group.materialDetail))
+         {
+             // The moment lives in a linear, unmipped texture like RGBM. Its components interpolate before decoding.
+-            bgfx::setTexture(IndoorDirectionalLightmapStage, m_directionalLightmapSamplerHandle,
+-                m_directionalLightmapTextureHandles[size_t(lightmapPage)], uint32_t(IndoorLightmapSamplerFlags));
++            bindTexture(IndoorDirectionalLightmapStage, m_directionalLightmapSamplerHandle,
++                m_directionalLightmapTextureHandles[size_t(lightmapPage)],
++                TextureFilterProfile::Lightmap, IndoorLightmapSamplerFlags);
+             program = directionalProgram;
+         }
+         bgfx::submit(viewId, program);
+diff --git a/tools/lighting/bake_geometry.py b/tools/lighting/bake_geometry.py
+index b207df484..842b1b04e 100644
+--- a/tools/lighting/bake_geometry.py
++++ b/tools/lighting/bake_geometry.py
+@@ -1,5 +1,6 @@
+ """Geometry and encoding helpers shared by the offline lighting producers (outdoor bake_outdoor.py, indoor
+ bake_indoor.py) and their regression tests."""
++from collections import defaultdict
+ import math
+ 
+ 
+@@ -290,3 +291,109 @@ def group_coplanar_faces(faces, normal_tolerance=1e-3, distance_tolerance=1.0, w
+     for index in range(len(faces)):
+         groups.setdefault(find(index), []).append(index)
+     return sorted(groups.values(), key=lambda group: group[0])
++
++
++def _projected_triangles_overlap(a, b):
++    """Strict interior overlap in 2D (the triangles may share an edge or vertex)."""
++    for triangle in (a, b):
++        for p, q in zip(triangle, triangle[1:] + triangle[:1]):
++            u, v = p[1] - q[1], q[0] - p[0]
++            aa = [u * x + v * y for x, y in a]
++            bb = [u * x + v * y for x, y in b]
++            if max(aa) <= min(bb) or max(bb) <= min(aa):
++                return False
++    return True
++
++
++def continuous_triangle_charts(receivers, indices, spacing):
++    """Grow bounded charts along whole edges of a shallow, non-overlapping patch."""
++    edge_owners = defaultdict(list)
++    for index in indices:
++        points = receivers[index]['points']
++        for a, b in zip(points, points[1:] + points[:1]):
++            edge_owners[tuple(sorted((a, b)))].append(index)
++    adjacent = defaultdict(list)
++    for pair in edge_owners.values():
++        if len(pair) == 2:
++            a, b = pair
++            adjacent[a].append(b)
++            adjacent[b].append(a)
++
++    uncharted = set(indices)
++    for seed in indices:
++        if seed not in uncharted:
++            continue
++        normal = receivers[seed]['normal']
++        drop = max(range(3), key=lambda i: abs(normal[i]))
++        u, v = (i for i in range(3) if i != drop)
++        axes = (tuple(float(i == u) for i in range(3)), tuple(float(i == v) for i in range(3)))
++        seed_points = receivers[seed]['points']
++        origin = seed_points[0]
++        limit = 48 * spacing
++        if any(max(p[axis] for p in seed_points) - min(p[axis] for p in seed_points) > limit for axis in (u, v)):
++            uncharted.remove(seed)
++            yield [seed], None
++            continue
++        cell_size = spacing * 4
++        members = []
++        bounds = None
++        # Restrict projected area and fold angle without imposing a chart boundary at every BSP triangle.
++        cos_limit = math.cos(math.radians(25))
++        pending = [seed]
++        visited = {seed}
++        footprints = defaultdict(list)
++        projected = {}
++        for index in pending:
++            member = receivers[index]
++            points = member['points']
++            triangle = [(p[u], p[v]) for p in points]
++            lo_u, lo_v = map(min, zip(*triangle))
++            hi_u, hi_v = map(max, zip(*triangle))
++            joined = ((min(bounds[0], lo_u), min(bounds[1], lo_v), max(bounds[2], hi_u), max(bounds[3], hi_v))
++                      if bounds is not None else (lo_u, lo_v, hi_u, hi_v))
++            if index != seed:
++                if (sum(a * b for a, b in zip(normal, member['normal'])) < cos_limit
++                        or abs(member['normal'][drop]) < .55
++                        or normal[drop] * member['normal'][drop] <= 0
++                        or max(joined[2] - joined[0], joined[3] - joined[1]) > limit
++                        or any(abs(sum((p[k] - origin[k]) * normal[k] for k in range(3))) > spacing / 2
++                               for p in points)):
++                    continue
++            cells = [(x, y) for y in range(math.floor(lo_v / cell_size), math.ceil(hi_v / cell_size))
++                     for x in range(math.floor(lo_u / cell_size), math.ceil(hi_u / cell_size))]
++            overlaps = {other for cell in cells for other in footprints[cell]}
++            if any(_projected_triangles_overlap(triangle, projected[other]) for other in overlaps):
++                continue
++            projected[index] = triangle
++            for cell in cells:
++                footprints[cell].append(index)
++            bounds = joined
++            uncharted.remove(index)
++            members.append(index)
++            for other in adjacent[index]:
++                if other in uncharted and other not in visited:
++                    visited.add(other)
++                    pending.append(other)
++        yield sorted(members), axes if len(members) > 1 else None
++
++
++def dilation_sources(coverage, ids, radius):
++    """Find the nearest covered texel of the same chart, within the padded margin."""
++    import numpy as np
++
++    height, width = ids.shape
++    indices = np.arange(height * width, dtype=np.int32).reshape(height, width)
++    sources = indices.copy()
++    covered = coverage > 0
++    filled = covered.copy()
++    offsets = ((dx, dy) for dy in range(-radius, radius + 1) for dx in range(-radius, radius + 1)
++               if 0 < dx * dx + dy * dy <= radius * radius)
++    for dx, dy in sorted(offsets, key=lambda offset: offset[0] ** 2 + offset[1] ** 2):
++        ys = slice(max(0, dy), height + min(0, dy))
++        yd = slice(max(0, -dy), height + min(0, -dy))
++        xs = slice(max(0, dx), width + min(0, dx))
++        xd = slice(max(0, -dx), width + min(0, -dx))
++        use = (ids[ys, xs] == ids[yd, xd]) & (ids[yd, xd] >= 0) & covered[ys, xs] & ~filled[yd, xd]
++        sources[yd, xd][use] = indices[ys, xs][use]
++        filled[yd, xd][use] = True
++    return sources
+diff --git a/tools/lighting/bake_indoor.py b/tools/lighting/bake_indoor.py
+index cfcf9ebac..304b36834 100644
+--- a/tools/lighting/bake_indoor.py
++++ b/tools/lighting/bake_indoor.py
+@@ -35,8 +35,8 @@ import numpy as np
+ 
+ ROOT = Path(__file__).resolve().parents[2]
+ sys.path.insert(0, str(Path(__file__).resolve().parent))
+-from bake_geometry import (fnv, group_coplanar_faces, newell_normal, pack_lightmap_charts, plane_chart_basis,  # noqa
+-                           rgbm, rle_bgra)
++from bake_geometry import (continuous_triangle_charts, dilation_sources, fnv, group_coplanar_faces,  # noqa: E402
++                           newell_normal, pack_lightmap_charts, plane_chart_basis, rgbm, rle_bgra)
+ from bake_assets import bake_texture_paths, dependency_name, liquid_face_colours  # noqa: E402
+ 
+ MAGIC = b'OYILIT1\0'
+@@ -62,7 +62,7 @@ def load_profile(path, samples):
+     defaults = {'units_per_texel': 16, 'page_size': 2048, 'padding': 2, 'samples': 128, 'bounces': 3,
+                 'light_size': 24, 'direct_scale': 1.0, 'bounce_scale': 1.0, 'ambient_scale': 0.5, 'blur_radius': 2,
+                 'emitters': [], 'sky_scale': 1.0, 'outward_distance': 4096, 'glass': [], 'max_lighting': 4.0,
+-                'ambient_colour': [1.0, 1.0, 1.0], 'shadowless_faces': []}
++                'ambient_colour': [1.0, 1.0, 1.0], 'shadowless_faces': [], 'continuous_charts': False}
+     profile = dict(defaults, **profile)
+     profile.setdefault('sky_bounce_scale', profile['bounce_scale'])
+     for emitter in profile['emitters']:
+@@ -80,7 +80,7 @@ def load_profile(path, samples):
+         raise ValueError('page_size must be a power of two between 64 and 4096')
+     if not 0 < profile['max_lighting'] <= 4:
+         raise ValueError('max_lighting must be within (0, 4]: the file stores RGBM up to 4')
+-    if profile['samples'] < 1 or profile['units_per_texel'] <= 0:
++    if profile['samples'] < 1 or not math.isfinite(profile['units_per_texel']) or profile['units_per_texel'] <= 0:
+         raise ValueError('Samples and texel spacing must be positive')
+     limit = profile.get('rendered_limit')
+     if limit is not None and not (0 < limit.get('mean', 255) <= 255 and 0 <= limit.get('clip', 100) <= 100
+@@ -214,19 +214,27 @@ def build_charts(scene, profile, emitters):
+             n = tuple(-v for v in n)
+             points.reverse()
+         receivers.append({'face': face, 'points': points, 'normal': n, 'emitter': emitters.get(face['index'])})
++    upt = profile['units_per_texel']
++    continuous = profile['continuous_charts']
+     groups = []
+     # Emitter faces and translucent faces chart apart from the rest (their light is set per chart in compose).
+     for emitting, translucent in ((False, False), (True, False), (False, True), (True, True)):
+         subset = [i for i, r in enumerate(receivers) if (r['emitter'] is not None) == emitting
+                   and ('translucency' in r['face']) == translucent]
+-        groups += [[subset[i] for i in group]
+-                   for group in group_coplanar_faces([(receivers[i]['points'], receivers[i]['normal'])
+-                                                      for i in subset])]
+-    upt = profile['units_per_texel']
++        if continuous and not (emitting or translucent):
++            triangles = [i for i in subset if len(receivers[i]['points']) == 3
++                         and not receivers[i]['face']['mover']
++                         and not receivers[i]['face'].get('liquid', False)
++                         and receivers[i]['face']['texture'].lower() not in LIQUID_ALBEDO]
++            subset = sorted(set(subset) - set(triangles))
++            groups.extend(continuous_triangle_charts(receivers, triangles, upt))
++        groups.extend(([subset[i] for i in group], None)
++                      for group in group_coplanar_faces([(receivers[i]['points'], receivers[i]['normal'])
++                                                         for i in subset]))
+     charts = []
+-    for group in groups:
++    for group, axes in groups:
+         members = [receivers[i] for i in group]
+-        axis_u, axis_v = plane_chart_basis(members[0]['normal'])
++        axis_u, axis_v = axes or plane_chart_basis(members[0]['normal'])
+         coords = [(sum(p[k] * axis_u[k] for k in range(3)), sum(p[k] * axis_v[k] for k in range(3)))
+                   for member in members for p in member['points']]
+         lo = np.min(coords, axis=0)
+@@ -238,7 +246,7 @@ def build_charts(scene, profile, emitters):
+             sectors[member['face']['sector']] = sectors.get(member['face']['sector'], 0) + 1
+         charts.append({'members': members, 'axis_u': axis_u, 'axis_v': axis_v, 'lo': lo, 'span': span,
+                        'size': size, 'sector': max(sectors, key=sectors.get), 'emitter': members[0]['emitter'],
+-                       'translucent': 'translucency' in members[0]['face']})
++                       'translucent': 'translucency' in members[0]['face'], 'projected': axes is not None})
+     placements, dimensions = pack_lightmap_charts([c['size'] for c in charts], profile['page_size'],
+                                                   profile['padding'], first_fit=True)
+     for chart, (page, x, y, w, h) in zip(charts, placements):
+@@ -493,7 +501,7 @@ def bake_passes(scene, charts, dimensions, profile, texture_paths, out, lights,
+         bpy.context.view_layer.objects.active = obj
+         bake = blender_scene.render.bake
+         bake.use_pass_color = False
+-        bake.margin = profile['padding']
++        bake.margin = 0 if profile['continuous_charts'] else profile['padding']
+         bake.margin_type = 'EXTEND'
+         terms = [(term, None) for term in TERMS + (SKY_TERMS if emissive else [])]
+         terms += [(f'direction_{index}', light_objects[index]) for index in directional]
+@@ -586,8 +594,42 @@ def directional_indices(selectors, scene_lights, extra_lights):
+     return selected
+ 
+ 
++def chart_world_positions(chart, columns, rows):
++    """Receiver positions at texel centres, reconstructed on the projected triangles."""
++    x, y, w, h = chart['rect']
++    member = chart['members'][0]
++    normal = np.asarray(member['normal'], dtype=np.float32)
++    u, v = np.asarray([chart['axis_u'], chart['axis_v']], dtype=np.float32)
++    du = chart['lo'][0] + (columns - x) * chart['span'][0] / (w - 1)
++    dv = chart['lo'][1] + (rows - y) * chart['span'][1] / (h - 1)
++    points = du[None, :, None] * u + dv[:, None, None] * v
++    if chart['projected']:
++        depth = np.cross(u, v)
++        # First fill with the reference plane, then reconstruct interior texels on their receiver.
++        points += ((np.dot(member['points'][0], normal) - points @ normal)
++                   / (normal @ depth))[:, :, None] * depth
++        for receiver in chart['members']:
++            verts = np.asarray(receiver['points'], dtype=np.float32)
++            uv = verts @ np.stack([u, v]).T
++            ii = np.flatnonzero((du >= uv[:, 0].min()) & (du <= uv[:, 0].max()))
++            jj = np.flatnonzero((dv >= uv[:, 1].min()) & (dv <= uv[:, 1].max()))
++            if not (len(ii) and len(jj)):
++                continue
++            xy = np.stack(np.meshgrid(du[ii], dv[jj]), axis=-1)
++            a, b = uv[1:] - uv[0]
++            det = a[0] * b[1] - a[1] * b[0]
++            dx, dy = (xy - uv[0]).transpose(2, 0, 1)
++            t, q = (dx * b[1] - dy * b[0]) / det, (a[0] * dy - a[1] * dx) / det
++            r, c = np.where((t >= -1e-5) & (q >= -1e-5) & (t + q <= 1 + 1e-5))
++            points[jj[r], ii[c]] = verts[0] + t[r, c, None] * (verts[1] - verts[0]) \
++                + q[r, c, None] * (verts[2] - verts[0])
++    else:
++        points += np.dot(member['points'][0], normal) * normal
++    return points
++
++
+ def directional_page(page, charts, ids, coverage, raw, lighting, scale, padding, directional, out):
+-    """Weighted direct-light moment, in BLV world axes, including Cycles' chart-local bake margin."""
++    """Weighted direct-light moment in BLV world axes at the covered texels."""
+     height, width = ids.shape
+     positions = np.zeros((height, width, 3), dtype=np.float32)
+     valid = np.zeros((height, width), dtype=bool)
+@@ -600,13 +642,7 @@ def directional_page(page, charts, ids, coverage, raw, lighting, scale, padding,
+         rows = slice(max(0, y - padding), y + h + padding)
+         cols = slice(max(0, x - padding), x + w + padding)
+         mask = (ids[rows, cols] == index) & (coverage[rows, cols] > 0)
+-        member = chart['members'][0]
+-        normal = np.asarray(member['normal'], dtype=np.float32)
+-        u, v = np.asarray([chart['axis_u'], chart['axis_v']], dtype=np.float32)
+-        du = chart['lo'][0] + (np.arange(width)[cols] - x) * chart['span'][0] / (w - 1)
+-        dv = chart['lo'][1] + (np.arange(height)[rows] - y) * chart['span'][1] / (h - 1)
+-        points = (du[None, :, None] * u + dv[:, None, None] * v
+-                  + np.dot(member['points'][0], normal) * normal)
++        points = chart_world_positions(chart, np.arange(width)[cols], np.arange(height)[rows])
+         positions[rows, cols][mask] = points[mask]
+         valid[rows, cols] |= mask
+ 
+@@ -701,6 +737,12 @@ def compose(scene, charts, dimensions, profile, passes, colour_of, directional=N
+         if directional:
+             vectors = directional_page(page, charts, ids[page], coverage, scale * raw, lighting,
+                                        scale * profile['direct_scale'], profile['padding'], directional, out)
++        if profile['continuous_charts']:
++            sources = dilation_sources(coverage, ids[page], profile['padding'])
++            lighting = lighting.reshape(-1, 3)[sources]
++            if directional:
++                vectors = vectors.reshape(-1, 3)[sources]
++        if directional:
+             directions.append(rle_bgra(encode_direction(vectors)))
+         # Translucent glass at least as bright as the profile's `glass` level for its texture (MM9's preprocessor
+         # lights a translucent surface from both sides, unshadowed; the bake gives a pane only its front's light).
+@@ -826,7 +868,9 @@ def main():
+     assets = args.assets.resolve()
+     extra_sources = [path.resolve() for path in args.sources]
+     profile = load_profile(args.profile, args.samples)
+-    if args.units_per_texel:
++    if args.units_per_texel is not None:
++        if not math.isfinite(args.units_per_texel) or args.units_per_texel <= 0:
++            parser.error('--units-per-texel must be positive and finite')
+         profile['units_per_texel'] = args.units_per_texel
+     if args.layout_only:
+         profile['layout_only'] = True
+@@ -894,28 +938,28 @@ def main():
+     if directional:
+         recipe['directional'] = {'sources': selectors, 'codec': 'signed-moment-bgra8'}
+ 
++    # Every drawn face's texture (its mean colour is what light bounces off).
++    texture_paths, _ = bake_texture_paths(assets, scene['world'], extra_sources)
++    liquid_colours, liquids_path = liquid_face_colours(assets, scene['world'])
++    LIQUID_ALBEDO.update(liquid_colours)
+     emitters = classify_emitters(scene, profile)
+     charts, dimensions = build_charts(scene, profile, emitters)
+     print('EMITTERS', len(emitters), 'faces;', 'extra lights', len(extra_lights), flush=True)
+     texels = sum(w * h for w, h in dimensions)
+     print('CHARTS', len(charts), 'pages', dimensions, 'texels', texels, flush=True)
+     start = time.monotonic()
+-    # Every drawn face's texture (its mean colour is what light bounces off).
+-    texture_paths, _ = bake_texture_paths(assets, scene['world'], extra_sources)
+-    # A liquid without a picture bounces its liquids.yml colour.
+-    liquid_colours, liquids_path = liquid_face_colours(assets, scene['world'])
+-    LIQUID_ALBEDO.update(liquid_colours)
+     for texture in sorted({f['texture'].lower() for f in scene['faces']
+                            if f['visible'] and not f['attributes'] & INDOOR_SKY}):
+-        if texture in liquid_colours and (directional or texture not in texture_paths):
++        if texture in liquid_colours and (directional or profile['continuous_charts'] or texture not in texture_paths):
+             dependency(liquids_path)
+         if texture not in texture_paths and texture in liquid_colours:
+             continue
+         if texture not in texture_paths:
+             raise ValueError('Missing authoritative bake material: ' + texture)
+         dependency(texture_paths[texture])
+-    # Direction passes must describe the same UVs, casters, lights and sampling as the base passes.
+-    if directional:
++    # Saved passes with projected UVs or separate direction must match all tracing inputs.
++    traced = directional or profile['continuous_charts'] or receipt.exists()
++    if traced:
+         compose_keys = {'direct_scale', 'bounce_scale', 'ambient_scale', 'ambient_colour',
+                         'blur_radius', 'sky_scale', 'sky_bounce_scale', 'max_lighting', 'rendered_limit'}
+         trace = {'profile': {key: value for key, value in profile.items() if key not in compose_keys},
+@@ -925,7 +969,7 @@ def main():
+                  'geometry_helper': recipe['geometry_helper_sha256']}
+         signature = hashlib.sha256(json.dumps(trace, sort_keys=True).encode()).hexdigest()
+         if args.recompose and (not receipt.exists() or json.loads(receipt.read_text())['sha256'] != signature):
+-            raise ValueError('Directional trace inputs changed; bake again without --recompose')
++            raise ValueError('Trace inputs changed; bake again without --recompose')
+     (out / recipe_name.name).write_text(json.dumps(recipe, sort_keys=True, indent=2) + '\n')
+     deps[str(recipe_name)] = fnv((out / recipe_name.name).read_bytes())
+     directions = []
+@@ -950,7 +994,7 @@ def main():
+         else:
+             passes = bake_passes(scene, charts, dimensions, profile, texture_paths, out,
+                                  scene['lights'] + extra_lights, emitters, directional)
+-            if directional:
++            if traced:
+                 receipt.write_text(json.dumps({'sha256': signature}) + '\n')
+         bake_seconds = time.monotonic() - start
+         display = {}
+diff --git a/tools/lighting/test_bake_geometry.py b/tools/lighting/test_bake_geometry.py
+index f2489f0f7..c0b9dce17 100644
+--- a/tools/lighting/test_bake_geometry.py
++++ b/tools/lighting/test_bake_geometry.py
+@@ -1,7 +1,8 @@
+ import unittest
+ 
+-from bake_geometry import (face_basis, group_coplanar_faces, newell_normal, pack_lightmap_charts,
+-                           plane_chart_basis, rle_bgra, terrain_triangles_on_floors)
++from bake_geometry import (continuous_triangle_charts, dilation_sources, face_basis, group_coplanar_faces,
++                           newell_normal, pack_lightmap_charts, plane_chart_basis, rle_bgra,
++                           terrain_triangles_on_floors)
+ 
+ 
+ class FaceBasisTests(unittest.TestCase):
+@@ -96,6 +97,33 @@ class IndoorChartTests(unittest.TestCase):
+         self.assertTrue(all(page == 0 and y == 1 for page, _, y, _, _ in placements))
+ 
+ 
++class ContinuousIndoorChartTests(unittest.TestCase):
++    def test_shallow_slope_and_its_flat_neighbour_share_a_projection(self):
++        faces = [
++            {'points': [(0, 0, 0), (20, 0, 0), (0, 20, 0)], 'normal': (0, 0, 1)},
++            {'points': [(20, 0, 0), (20, 20, 2), (0, 20, 0)], 'normal': (-.099, -.099, .990)},
++        ]
++        self.assertEqual(list(continuous_triangle_charts(faces, [0, 1], 8)),
++                         [([0, 1], ((1, 0, 0), (0, 1, 0)))])
++
++    def test_overlapping_or_perpendicular_neighbours_have_separate_projections(self):
++        first = {'points': [(0, 0, 0), (20, 0, 0), (0, 20, 0)], 'normal': (0, 0, 1)}
++        for other in (
++            {'points': [(0, 0, 0), (20, 0, 0), (4, 8, 1)], 'normal': (0, -.124, .992)},
++            {'points': [(20, 0, 0), (0, 0, 0), (0, 0, 20)], 'normal': (0, 1, 0)},
++        ):
++            with self.subTest(other=other):
++                self.assertEqual(list(continuous_triangle_charts([first, other], [0, 1], 8)),
++                                 [([0], None), ([1], None)])
++
++    def test_dilation_uses_nearest_original_texel_and_respects_chart_ids(self):
++        import numpy as np
++
++        ids = np.array([[0, 0, 0, 0, 0, 1, 1]], dtype=np.int32)
++        coverage = np.array([[0, 1, 0, 0, 0, 0, 1]], dtype=np.float32)
++        self.assertEqual(dilation_sources(coverage, ids, 2).tolist(), [[1, 1, 1, 1, 4, 6, 6]])
++
++
+ class TerrainOnFloorTests(unittest.TestCase):
+     # Ravenshore (MM8 out02.odm): the crystal stands on a terrain plateau of height 320 (native 10) over a pit, and
+     # its four models' DIRTtyl floors at z 320 cover the plateau around the crystal.
+-- 
+2.43.0
+
