@@ -86,9 +86,9 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Low impact.** Arx fades light flares in and out over a few frames based on visibility. Easing the halo intensity after a visibility change would reduce popping as the camera moves past a doorway or a corner.
 
-![Torch halo with a hard-cut visibility curve and a proposed timed fade curve](images/halo-occlusion.jpg)
+![Torch 05 on the C9 stand with softer cobwebs, above schematic curves for an abrupt cutoff and a timed fade](images/halo-occlusion.jpg)
 
-*The same C4 capture under both curves. The curves illustrate the current hard cut and the proposed fade across an occlusion event.*
+*The C9 frame shows the torch after the cobweb opacity adjustment. The curves illustrate the proposed change in halo visibility over time. A fixed-exposure clip moving past an occluder would show the transition in the engine.*
 
 ## 8. Shadows from a few key point lights
 
