@@ -2,9 +2,9 @@
 
 I'm building Medusa, a dark underground city campaign in OpenYAMM. I compared the OpenYAMM 3.4 renderer with Arx Libertatis 1.3-dev and the Arx Fatalis DX11 Enhanced 0.1.0 fork. The test scene is the Arx Fatalis prologue, converted locally from my purchased copy. The proposals below are ordered by how much they would help dark indoor maps. The liquids notes also cover the OpenYAMM 3.5 code.
 
-[Directional light on the same C9 bake](#1-directional-baked-lighting) · [Bake seams, noise and torch overlays](#2-cleaner-bakes-with-continuous-charts-dilation-and-denoising) · [C2 → C8 stand overview](images/torch-05.gif)
+[Current stand, all eight views](images/stand-c9-soft-cobwebs.jpg) · [Directional light on the same C9 bake](#1-directional-baked-lighting) · [C2 → current stand, torch corridor](images/torch-05.gif)
 
-The C2 → C8 overview combines visible flame, dressing, lamp calibration and directional baking. Each C9 comparison uses the same camera and identifies the setting that changes.
+The current Arx test stand uses the C9 denoised bake (96 Cycles samples plus OIDN) and reduced cobweb opacity. All eight views use the same updated scene. The change is most visible in the torch corridor (05) and goblin hall (06). The C2 → C9 overview combines visible flame, dressing, lamp calibration and directional baking.
 
 [Prototype and review steps](patches/PR.md) · [Research notes in Russian](#research-and-patches) · [Medusa city pilot](#medusa-city-pilot) · [Liquids](#liquids)
 
@@ -14,7 +14,7 @@ OpenYAMM already has per-pixel dynamic lights through LightGrid (up to 256 per f
 
 The stand sheets use fixed camera positions. **L1** is the Arx Libertatis reference. **C2** is the original OpenYAMM stand. **C8** is the calibrated directional bake with continuous charts, and **C9** adds chart-local denoising and a larger sample budget. The low-priority proposals and several fire and ambience ideas use visual references or illustrations, as indicated in their captions.
 
-[Final test stand, L1 | C2 | C8](images/sheet-final.jpg) · [Denoising pass, L1 | C8 | C9](images/sheet-final-c9.jpg) · [Arx Libertatis and OpenYAMM J17 baseline](images/sheet-j17.jpg)
+The archived sheets record earlier experiments at their original settings. The J28 C9 sheet still uses the original cobweb opacity. [J27 stand, L1 | C2 | C8](images/sheet-final.jpg) · [J28 denoising, L1 | C8 | C9](images/sheet-final-c9.jpg) · [J17 baseline](images/sheet-j17.jpg)
 
 ## 1. Directional baked lighting
 
@@ -26,7 +26,7 @@ The OpenYAMM 3.4 prototype reads older lightmaps and adds direction in `.lightin
 
 ![The same C9 masonry beside torch 05 with directional lighting off and on](images/direction-c9.jpg)
 
-*Torch 05, same camera, lamps and denoised C9 bake. Switching direction affects the fine relief and brightness of individual stones on the left wall.*
+*Torch 05, same camera, lamps, denoised C9 bake and reduced cobweb opacity in both captures. Switching direction affects the fine relief and brightness of individual stones on the left wall.*
 
 [Animated toggle on the same crop](images/direction-c9.gif)
 
@@ -40,7 +40,7 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 ![Wall 02 with the 20-sample C8 bake and the 96-sample denoised C9 bake](images/bake-noise-c8-c9.jpg)
 
-*Wall 02, same lamps, exposure and UVs. C9 reduces the broad blotches. A separate 256-sample bake also produced a brighter wall, so the lamp balance on this wall still needs calibration.*
+*J28 bake comparison. Both frames use the same lamps, exposure, UVs and original cobweb settings. C9 reduces the broad blotches. A separate 256-sample bake also produced a brighter wall, so the lamp balance on this wall still needs calibration.*
 
 [Floor 06 seam comparison](images/floor-06.jpg) · [J25 seam close-ups](images/sheet-j25-seams.jpg) · [J26 wall close-up](images/wall-02.jpg) · [Full J26 sheet](images/sheet-j26.jpg) · [Full C8 and C9 comparison](images/sheet-final-c9.jpg)
 
@@ -54,9 +54,7 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Medium impact.** The indoor sector ambient path clamps the base at roughly 0.18 after mapping darkness level to `(248 − 8 × level) / 255`. An optional floor override per map or room would let authors keep unlit pockets dark while preserving readable fire pools. The cave reference shows the desired separation between near surfaces and recesses. [Indoor lighting paths](research/OPENYAMM_NOW.md#как-свет-доходит-до-кадра)
 
-![Cave entry in the C2 stand and darker recesses in Arx Libertatis](images/room-ambient.jpg)
-
-*OpenYAMM C2 → Arx Libertatis look reference at pose 07. Lighting and scene details differ across the two renders.*
+[Archived C2 and Arx Libertatis look reference at pose 07](images/room-ambient.jpg). Lighting and scene details differ across the two renders. The room-level ambient control is a design proposal.
 
 ## 4. Flicker curve for fire lights
 
@@ -64,7 +62,7 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Design proposal.** A fixed-camera clip of the flame and its light pool would show whether the two stay in sync.
 
-[Adding visible fire and dressing in J18](images/sheet-j18.jpg) · [J19 flame, grate and ceiling hangings](images/sheet-j19.jpg)
+Archived stand captures: [J18 visible fire and dressing](images/sheet-j18.jpg) · [J19 flame, grate and ceiling hangings](images/sheet-j19.jpg)
 
 ## 5. Bloom from scene colour
 
@@ -94,13 +92,13 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Low impact.** Add optional cubemap shadows for one to six marked lights, as in the Arx VR 0.5.0 fork. Updating those cubemaps is expensive. Static fixtures already benefit from baking. Reserve the runtime path for lights or occluders that move, such as a dynamic lamp near a gate.
 
-![The cells arch in C2 and the same arch dressed with a grate and baked light in C8](images/point-shadow-reference.jpg)
+![The cells arch in C2 and the same arch with a grate on the current C9 test stand](images/point-shadow-reference.jpg)
 
-*The C2 arch → C8 gate shows the kind of local occluder a point light should respect. The C8 frame uses a static bake. Test the requested runtime feature with the gate or light in motion.*
+*The C2 open arch and C9 grate show the kind of local occluder a point light should respect. The C9 frame uses a static bake and the updated cobweb settings. A runtime shadow test would move the gate or light.*
 
 ## Medusa city pilot
 
-Medusa is my own campaign. In J21 I added visible fires, local pools of light, translucent dressing and mist using existing OpenYAMM map features. In J23 I tightened the pools, tuned board and masonry materials, and kept the dark span between crossings. The bridge C–D comparison uses the same camera looking from C.
+Medusa is my own campaign. In J21 I added visible fires, local pools of light, translucent dressing and mist using existing OpenYAMM map features. In J23 I tightened the pools, tuned board and masonry materials, and kept the dark span between crossings. The bridge C–D comparison uses the same camera looking from C. These views use the independent Medusa city pilot settings.
 
 ![Medusa bridge C–D before the city lighting pass and after J23 at the same camera](images/medusa-bridge.gif)
 
@@ -112,7 +110,7 @@ J29 compared the Arx Libertatis lake and waterfall against the stock OpenYAMM wa
 
 ![Lake and waterfall in Arx Libertatis, then OpenYAMM with planar reflections on and off](images/liquids-comparison.jpg)
 
-*Compare reflections off → on (right → centre), then use Arx Libertatis (left) as an appearance reference. Watch the pool for reflection changes and the falling sheet for differences in blending.*
+*J29 water control. The OpenYAMM captures use the C9 scene with directional relighting disabled. Compare reflections off → on (right → centre), then use Arx Libertatis (left) as an appearance reference. Watch the pool for reflection changes and the falling sheet for differences in blending.*
 
 1. Add optional coverage, dark blending, band width and foam controls for falling water, with a continuous UV phase across faces.
 2. Let authors mark a landing point or line that ties together drops, ripples, local mist and sound under a per-source budget.
