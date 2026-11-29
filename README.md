@@ -2,9 +2,9 @@
 
 I'm building Medusa, a dark underground city campaign in OpenYAMM. I compared the OpenYAMM 3.4 renderer with Arx Libertatis 1.3-dev and the Arx Fatalis DX11 Enhanced 0.1.0 fork. The test scene is the Arx Fatalis prologue, converted locally from my purchased copy. The proposals below are ordered by how much they would help dark indoor maps. The liquids notes also cover the OpenYAMM 3.5 code.
 
-![Torch 05 at the same camera in OpenYAMM C2 and C8](images/torch-05.gif)
+[Directional light on the same C9 bake](#1-directional-baked-lighting) · [Bake seams, noise and torch overlays](#2-cleaner-bakes-with-continuous-charts-dilation-and-denoising) · [C2 → C8 stand overview](images/torch-05.gif)
 
-*C2 → C8 combines a visible flame, scene dressing, calibrated lamp energy and directional baking. The wall 02 toggle below isolates directional relighting.*
+The C2 → C8 overview combines visible flame, dressing, lamp calibration and directional baking. Each C9 comparison uses the same camera and identifies the setting that changes.
 
 [Prototype and review steps](patches/PR.md) · [Research notes in Russian](#research-and-patches) · [Medusa city pilot](#medusa-city-pilot) · [Liquids](#liquids)
 
@@ -18,15 +18,17 @@ The stand sheets use fixed camera positions. **L1** is the Arx Libertatis refere
 
 ## 1. Directional baked lighting
 
-**Highest impact.** The current indoor RGBM lightmaps supply baked colour. Dynamic lights can bring out a normal map and specular response, but with the party's Torch Light off, a fixed baked lamp leaves that material response missing. Enhanced evaluates up to 24 nearby static lights per pixel for specular. OpenYAMM's surface-materials plan already mentions a dominant direction for room bakes. [Surface materials plan, §8](https://github.com/pjasicek/openyamm/blob/77fa3d828/devdocs/SURFACE_MATERIALS_PLAN.md)
+**Top priority for the prototype.** The current indoor RGBM lightmaps supply baked colour. Dynamic lights can bring out a normal map and specular response, but with the party's Torch Light off, a fixed baked lamp leaves that material response missing. Enhanced evaluates up to 24 nearby static lights per pixel for specular. OpenYAMM's surface-materials plan already mentions a dominant direction for room bakes. [Surface materials plan, §8](https://github.com/pjasicek/openyamm/blob/77fa3d828/devdocs/SURFACE_MATERIALS_PLAN.md)
 
 Bake one signed BGRA8 direction page alongside each RGBM page in `bake_indoor.py`. Use Cycles visibility to weight the dominant direct-light direction. The weight falls in shadow, where bounce dominates and where opposing light contributions cancel. The wall shader uses the direction and baked colour to relight the material normal and a bounded specular highlight.
 
 The OpenYAMM 3.4 prototype reads older lightmaps and adds direction in `.lighting` v3. The runtime setting defaults to off. When enabled, the extra direction page costs four bytes per atlas texel and one bilinear texture sample per eligible fragment, plus the material response. The shader needs no depth or frame history. Android GLES shader variants compiled on the host. On-device validation and GPU timings remain open. [Prototype and review steps](patches/PR.md)
 
-![Wall 02 crop on the same C7 bake, alternating between direction off and on](images/wall-02-direction.gif)
+![The same C9 masonry beside torch 05 with directional lighting off and on](images/direction-c9.jpg)
 
-*Wall 02, direction off → on. Same C7 camera, RGBM bake and light settings. Watch the response inside individual stones and along the mortar.*
+*Torch 05, same camera, lamps and denoised C9 bake. Switching direction affects the fine relief and brightness of individual stones on the left wall.*
+
+[Animated toggle on the same crop](images/direction-c9.gif)
 
 [Early J24 prototype](images/sheet-j24.jpg) · [J24 toggle and RGBM controls](images/sheet-j24-control.jpg) · [J25 lamp calibration and LLF comparison](images/sheet-j25.jpg)
 
@@ -36,11 +38,17 @@ The OpenYAMM 3.4 prototype reads older lightmaps and adds direction in `.lightin
 
 Low Cycles sample counts also left broad blotches. The sixth patch adds chart-local Open Image Denoise in linear HDR before the lightmap is packed. The J28 comparison bundles OIDN with a higher sample budget, and the research notes include a 96-sample control without OIDN. [J26 and J28 results](patches/PR.md#j26-checks-and-results)
 
-![Floor 06 comparison across C4, J25 and J26, showing the reduction in diagonal seams](images/floor-06.jpg)
+![Wall 02 with the 20-sample C8 bake and the 96-sample denoised C9 bake](images/bake-noise-c8-c9.jpg)
 
-*Floor 06, earlier bakes → C7 continuous charts. Compare the abrupt diagonals across the foreground floor.*
+*Wall 02, same lamps, exposure and UVs. C9 reduces the broad blotches. A separate 256-sample bake also produced a brighter wall, so the lamp balance on this wall still needs calibration.*
 
-[J25 seam close-ups](images/sheet-j25-seams.jpg) · [J26 wall close-up](images/wall-02.jpg) · [Full J26 sheet](images/sheet-j26.jpg) · [C8 and C9 denoising comparison](images/sheet-final-c9.jpg)
+[Floor 06 seam comparison](images/floor-06.jpg) · [J25 seam close-ups](images/sheet-j25-seams.jpg) · [J26 wall close-up](images/wall-02.jpg) · [Full J26 sheet](images/sheet-j26.jpg) · [Full C8 and C9 comparison](images/sheet-final-c9.jpg)
+
+### Dark bands in the torch corridor
+
+![Torch 05 with original cobweb opacity and with softer cobwebs on the same C9 bake](images/torch-05-overlays.jpg)
+
+*Torch 05, same camera and C9 bake. A test with the cobweb layers at zero opacity isolated the dark hanging bands. Reducing their opacity to 25% of the original value removes most of the bands while keeping the layers in the scene. The decorative flame can be at a different phase.*
 
 ## 3. Darker rooms from map data
 
@@ -54,9 +62,7 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Medium impact.** OpenYAMM's pulsing lights use a sine wave. A low-cost fire curve could add random, slightly different variation per colour channel, as in Arx's `ex_flicker`, and share a phase or seed with the flame model's emission so the light pool and the visible flame change together.
 
-![OpenYAMM C4 flame and the Arx Libertatis reference with regular pulse and irregular flicker sketches](images/fire-reference.jpg)
-
-*Torch 05, current OpenYAMM dressing → Arx Libertatis fire reference. The curves illustrate the timing difference. The captures show the flame and the nearby surfaces that would respond to it.*
+**Design proposal.** A fixed-camera clip of the flame and its light pool would show whether the two stay in sync.
 
 [Adding visible fire and dressing in J18](images/sheet-j18.jpg) · [J19 flame, grate and ceiling hangings](images/sheet-j19.jpg)
 
@@ -64,17 +70,15 @@ Low Cycles sample counts also left broad blotches. The sixth patch adds chart-lo
 
 **Medium impact.** OpenYAMM gathers bloom from emissive models and additive effects. An optional soft threshold on the rendered frame colour, as in Enhanced, would let bright non-emissive surfaces such as stone beside a fire contribute a little glow.
 
-![Same C4 capture annotated with the current emissive source and a proposed bloom contribution from lit masonry](images/bloom-reference.jpg)
-
-*Torch 05, emissive bloom → proposed scene-colour bloom. Annotations on the same C4 image mark the regions each pass would sample. The proposal adds the lit stone as a candidate when it clears the soft threshold.*
+**Design proposal.** A rendered comparison requires the scene-colour pass and identical exposure in both views.
 
 ## 6. Material maps for legacy textures
 
 **Medium impact.** Deriving height and normals directly from albedo with a Sobel filter made some dry masonry look wet or molten in the stand. Ceilings also picked up pale specular blobs. A legacy-texture cook option could separate broad albedo variations from detail, give dry stone weaker relief and set conservative roughness classes by texture name for MM6–MM8.
 
-![Medusa armourer masonry with material maps off and with tuned roughness and relief](images/legacy-materials.jpg)
+![Medusa warren entrance rock under the same torch with material maps off and on](images/materials-j23-rock.jpg)
 
-*Same Medusa doorway and party torch, maps off → hand-tuned material maps. Use the restrained response on the arch and jamb as a target for cook defaults.*
+*J23 close-up at the Medusa warren entrance, maps off → hand-tuned maps. The same party torch lights both views. The response of the stone texture changes subtly.*
 
 [Matched J23 material comparisons](images/city-j23-materials.jpg) · [Material research and map recipes](research/RULES.md)
 
