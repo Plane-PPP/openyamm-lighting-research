@@ -2,6 +2,42 @@
 
 I'm building Medusa, a dark underground city campaign in OpenYAMM. I compared the OpenYAMM 3.4 renderer with Arx Libertatis 1.3-dev and the Arx Fatalis DX11 Enhanced 0.1.0 fork. The test scene is the Arx Fatalis prologue, converted locally from my purchased copy. The proposals below are ordered by how much they would help dark indoor maps. The liquids notes also cover the OpenYAMM 3.5 code.
 
+## December update: cleaner indoor bakes on shipped maps
+
+![xeen_dd12 at the same camera: shipped bake, proposed bake, 2,048-sample reference](images/xeen-dd12-wall.gif)
+
+*xeen_dd12, same camera. Shipped bake → proposed bake → reference. The dark patches on the far wall are bake noise: the stock baker at 2,048 samples has none.* [Side by side](images/xeen-dd12-wall.jpg)
+
+MM6–MM8 maps use legacy indoor lighting, so I repeated the bake proposals on maps that ship Cycles bakes: three Xeen and two Hesper dungeons, each with its own bake profile. On `xeen_dd12` a stock rebake renders identically to the bake shipped on main `e5d1cd00c`. All columns are game captures at the same camera; the reference is the stock baker with only the sample count raised.
+
+| Map and view | Stock bake | Proposed bake |
+| --- | ---: | ---: |
+| `xeen_dd12`, wall above | 31.7 ± 1.1 | 13.7 ± 2.6 |
+| `xeen_dd12`, seam view | 4.1 ± 0.5 | 3.0 ± 0.4 |
+| `xeen_xd22`, plank view | 12.4 ± 1.4 | 9.9 ± 1.2 |
+| `xeen_xd22`, seam view | 3.1 ± 0.2 | 2.1 ± 0.2 |
+| `hh_d12`, three views | 1.5 / 2.3 / 1.7 | 1.0 / 1.2 / 1.1 |
+
+*Frame RMSE against the reference in 0–255 levels; mean ± standard deviation over four Cycles seeds (three for `hh_d12`, whose reference uses 512 samples). Hesper bakes are already clean, so the gain there is under two levels and hard to see.*
+
+The proposal is a five-commit series on main `e5d1cd00c`:
+
+1. **Charts.** Keep every stock chart group whole and add nearly coplanar neighbours. Hand-built Xeen and Hesper rooms barely change. On the converted Arx prologue, RGBM jumps across shared edges drop from 2,868 to 383.
+2. **Chart-local OIDN** on the direct and indirect HDR passes before packing. This is the change behind the wall above.
+3. **Direction page** as a `.lightdir` sidecar with the `.lamps` codec (BGR = zyx, A = share).
+4. **Material relight** through the shared lamp shader functions, off by default.
+5. **`direction_share_scale`** bake option.
+
+On Xeen and Hesper the direction page mostly adds a soft highlight, because their normal maps are gentle. Sections 1 and 2 below show the stronger Arx case. A seam stitch and two OIDN tweaks were tested and dropped, since they gained nothing beyond seed-to-seed variation.
+
+**Cause of the remaining patches (diagnosed, fix in test).** The baker's lamps use a constant falloff with a window at `radius`. Cycles' light tree, on by default in Blender 5.x, estimates each lamp's contribution from its power and distance, without the custom falloff, and every lamp has `energy = 1`. All the direct light on this wall comes from one distant lamp (`radius` 4,316, about 2,190 units away), and the tree rarely picks it. At 128 samples, 37% of the wall's texels get no direct light (reference: 0.3%), and `max_lighting` clips the surviving spikes, so the wall goes dark.
+
+Turning the tree off brings the proposed bake on this view to 5.7 (one seed so far). But it makes views lit by many nearby lamps worse: on the relief view, 1.5 becomes 5.7. A variant that keeps the tree but tells it each lamp's reach is being tested now.
+
+The series needs a rebase: 3.7 changed four of its files. The `patches/` folder still holds the earlier 3.4 prototype.
+
+## Arx prologue test stand
+
 [Current stand, all eight views](images/stand-c9-soft-cobwebs.jpg) · [Directional light on the same C9 bake](#1-directional-baked-lighting) · [C2 → current stand, torch corridor](images/torch-05.gif)
 
 The current Arx test stand uses the C9 denoised bake (96 Cycles samples plus OIDN) and reduced cobweb opacity. All eight views use the same updated scene. The change is most visible in the torch corridor (05) and goblin hall (06). The C2 → C9 overview combines visible flame, dressing, lamp calibration and directional baking.
@@ -136,4 +172,4 @@ Claude and Codex assisted with source review, the test stand and documentation.
 
 ## License and screenshots
 
-The text and code are licensed under the [GNU General Public License v3](LICENSE), matching OpenYAMM. The Arx Fatalis screenshots and captures are illustrations from my purchased copy, provided solely for visual comparison. The screenshot notice is separate from the GPLv3 grant for text and code. Game data, including original assets and HD packs, is not distributed here.
+The text and code are licensed under the [GNU General Public License v3](LICENSE), matching OpenYAMM. The Arx Fatalis screenshots and captures are illustrations from my purchased copy, and the OpenYAMM Xeen and Hesper captures are game screenshots. All are provided solely for visual comparison. The screenshot notice is separate from the GPLv3 grant for text and code. Game data, including original assets and HD packs, is not distributed here.
